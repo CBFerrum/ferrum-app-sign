@@ -262,10 +262,16 @@ export function RequestView({ request: r }: { request: SignRequest }) {
           <p>
             {placed(tr("Sign makes an {p1}. Each signer's agreement is recorded with the time and their browser, the finished PDF is sealed with a page listing the steps, and the fingerprints (SHA-256) of the files and a chain of the trail's entries let anyone see whether something changed afterwards."), { p1: <strong>{tr("electronic signature with an audit trail")}</strong> })}
           </p>
-          <p>
-            {placed(tr("It is {p1} a PAdES signature, and not an advanced or qualified electronic signature: the PDF carries no certificate that a PDF reader can validate, and signers are identified by their personal link and access code, not by an identity check. \"Check integrity\" compares fingerprints; it is not a certificate check."), { p1: <strong>{tr("not")}</strong> })}
-          </p>
-          <p>{tr("If a law or the other party requires a qualified signature, use a trust service provider instead.")}</p>
+          {r.signature_level === "Advanced" || r.signature_level === "Qualified" ? (
+            <p>{tr("This request is {level}: each signer signs with their own certificate through {name}, and a PDF reader can check each signature. Whether it counts as advanced or qualified depends on that trust service.", { level: isolate(r.signature_level), name: r.signing_provider ?? "" })}</p>
+          ) : (
+            <>
+              <p>
+                {placed(tr("A Simple request is {p1} a PAdES signature of each signer, and not an advanced or qualified electronic signature: the finished PDF carries the workspace's digital seal, which shows any later change but does not say who signed, and signers are identified by their personal link and access code, not by an identity check. \"Check integrity\" compares fingerprints and checks the seal."), { p1: <strong>{tr("not")}</strong> })}
+              </p>
+              <p>{tr("If a law or the other party requires a qualified signature, set the request's Signature Level to Qualified with a trust service.")}</p>
+            </>
+          )}
         </div>
       </Dialog>
     </div>

@@ -898,7 +898,7 @@ export function Ready({
       </Dialog>
 
       <DeclineDialog open={dialog?.kind === "decline"} onClose={() => setDialog(null)} onDecline={decline} />
-      <AboutDialog open={dialog?.kind === "about"} onClose={() => setDialog(dialog?.kind === "about" ? dialog.back : null)} />
+      <AboutDialog open={dialog?.kind === "about"} onClose={() => setDialog(dialog?.kind === "about" ? dialog.back : null)} provider={provider} />
     </div>
   );
 }
@@ -1123,7 +1123,16 @@ export function DeclineDialog({ open, onClose, onDecline }: { open: boolean; onC
   );
 }
 
-export function AboutDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function AboutDialog({ open, onClose, provider }: { open: boolean; onClose: () => void; provider?: { name?: string | null; digital: boolean } | null }) {
+  if (provider?.digital) {
+    return (
+      <Dialog open={open} onClose={onClose} title={tr("What kind of signature this is")} footer={<Button variant="primary" onClick={onClose}>{tr("Got it")}</Button>}>
+        <div className="stack sg-about" style={{ gap: 10 }}>
+          <p>{tr("This is a digital signature made with your own certificate through {name}: you approve it there, and a PDF reader can check it. Whether it is an advanced or a qualified electronic signature depends on that trust service. Sign records each step and seals the certificate of completion.", { name: provider.name ?? "" })}</p>
+        </div>
+      </Dialog>
+    );
+  }
   return (
     <Dialog open={open} onClose={onClose} title={tr("What kind of signature this is")} footer={<Button variant="primary" onClick={onClose}>{tr("Got it")}</Button>}>
       <div className="stack sg-about" style={{ gap: 10 }}>
@@ -1131,7 +1140,7 @@ export function AboutDialog({ open, onClose }: { open: boolean; onClose: () => v
           {placed(tr("This is an {p1}. When you sign, Sign records that you agreed, when, and from which browser, and seals the finished PDF with an extra page that lists those steps. If the file is changed afterwards, a check of it shows."), { p1: <strong>{tr("electronic signature with an audit trail")}</strong> })}
         </p>
         <p>
-          {placed(tr("It is {p1} a PAdES signature, and not an advanced or qualified electronic signature. The PDF carries no certificate that a PDF reader can validate, and you are identified by your personal link (and your access code, if you were given one), not by an identity check."), { p1: <strong>{tr("not")}</strong> })}
+          {placed(tr("It is {p1} a PAdES signature of your own, and not an advanced or qualified electronic signature: the finished PDF carries the workspace's digital seal, which shows any later change to the file but does not say who signed it, and you are identified by your personal link (and your access code, if you were given one), not by an identity check."), { p1: <strong>{tr("not")}</strong> })}
         </p>
         <p>
           {tr("Many agreements can be signed this way; whether it is enough for yours is for you and the sender to decide. If a law or the other side needs a qualified signature, don't sign here.")}
