@@ -2948,3 +2948,141 @@ async fn any_script() {
     t.sign(&acme, &token, None, body).await.unwrap();
     assert_eq!(kept(id).await, (json!("Ram"), false, false, false, json!("Completed")), "a drawing of text the fonts show is ignored");
 }
+
+// ───────────────────────────── S11-G5: the time-stamping authority ─────────────────────────────
+
+#[derive(der::Sequence)]
+struct TsImprint {
+    algorithm: x509_cert::spki::AlgorithmIdentifierOwned,
+    digest: der::asn1::OctetString,
+}
+
+#[derive(der::Sequence)]
+struct TsReq {
+    version: u8,
+    imprint: TsImprint,
+    nonce: der::asn1::Int,
+    cert_req: bool,
+}
+
+#[derive(der::Sequence)]
+struct TstInfo {
+    version: u8,
+    policy: der::asn1::ObjectIdentifier,
+    imprint: TsImprint,
+    serial: der::asn1::Int,
+    gen_time: der::asn1::GeneralizedTime,
+    #[asn1(optional = "true")]
+    nonce: Option<der::asn1::Int>,
+}
+
+/// One DER element: its tag, its length in the shortest form, its content.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let n = content.len();
+    let mut out = vec![tag];
+    match n {
+        0..=127 => out.push(n as u8),
+        128..=255 => out.extend([0x81, n as u8]),
+        _ => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// The time every stand-in stamp states.
+const STAMPED_AT: u64 = 1_800_000_000;
+
+/// An RFC 3161 authority standing in: it grants a token for the digest and nonce it is asked, at [`STAMPED_AT`].
+async fn stand_in_tsa() -> String {
+    use der::{Decode, Encode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let body = loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break Vec::new();
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                let len: usize =
+                    head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().to_string())).and_then(|v| v.parse().ok()).unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break buf[end + 4..end + 4 + len].to_vec();
+                }
+            };
+            let Ok(req) = TsReq::from_der(&body) else { continue };
+            let info = TstInfo {
+                version: 1,
+                policy: der::asn1::ObjectIdentifier::new_unwrap("1.2.3.4"),
+                imprint: req.imprint,
+                serial: der::asn1::Int::new(&[1]).unwrap(),
+                gen_time: der::asn1::GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(STAMPED_AT)).unwrap(),
+                nonce: Some(req.nonce),
+            };
+            let econtent = der::asn1::OctetString::new(info.to_der().unwrap()).unwrap().to_der().unwrap();
+            let ts_info_type = [0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x04];
+            let encap = tlv(0x30, &[ts_info_type.to_vec(), tlv(0xa0, &econtent)].concat());
+            let signed = tlv(0x30, &[vec![0x02, 0x01, 0x03, 0x31, 0x00], encap].concat());
+            let signed_data_type = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
+            let token = tlv(0x30, &[signed_data_type.to_vec(), tlv(0xa0, &signed)].concat());
+            let answer = tlv(0x30, &[vec![0x30, 0x03, 0x02, 0x01, 0x00], token].concat());
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/timestamp-reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&answer).await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn a_tsa_answer_is_kept_in_the_signature() {
+    run(time_stamped());
+}
+
+/// S11-G5: with a time-stamping authority, the seal carries its stamp (the verify names its time); with the authority out
+/// of reach, sealing fails and is retried, and a day after the last signature the seal is made without a stamp.
+async fn time_stamped() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
+    let base = stand_in_tsa().await;
+    let tsa: ferrum_kernel::connections::ConnectionInput = serde_json::from_value(json!({"name": "tsa", "label": "TSA", "enabled": true, "description": {
+        "base": base, "apps": ["sign"], "operations": {"stamp": {"method": "POST", "path": "/",
+            "body": {"file": "{{ inputs.request_file }}", "content_type": "application/timestamp-query", "max_bytes": 4096},
+            "result": {"token_file": {"file": {"max_bytes": 65536}}}, "inputs": ["request_file"], "changes": false}}}}))
+    .unwrap();
+    t.k.save_connection_def(&acme.admin, None, &tsa).await.expect("the authority");
+    let pdf = contract_pdf("Stamped");
+    let body = json!({"consent": true, "signature": {"text": "Cleo Client"}});
+    // Sending makes the settings row; then the authority is chosen.
+    let (first, token) = t.one_signer_request(&asha, "Stamped", &pdf).await;
+    let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa"})), None).await.unwrap();
+    t.sign(&acme, &token, None, body.clone()).await.unwrap();
+    let verdict = t.action(&asha, first, "verify", json!({})).await;
+    assert_eq!((verdict["valid"].clone(), verdict["seal"]["timestamp"].clone()), (json!(true), json!(STAMPED_AT)), "{verdict}");
+
+    // Out of reach: no seal, retried; a day after the last signature, sealed without a stamp.
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "nowhere"})), None).await.unwrap();
+    let (late, token) = t.one_signer_request(&asha, "Late", &pdf).await;
+    t.sign(&acme, &token, None, body).await.unwrap();
+    let r = t.get(&asha, "SignRequest", late).await;
+    assert_eq!(r["status"], json!("In Progress"), "not sealed while the authority is out of reach");
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    t.sql(&acme, &format!("update {signers} set signed_at = now() - interval '25 hours' where tenant_id = $1 and parent_id = $2"), late).await.unwrap();
+    t.sql(&acme, "update e_sign_request set updated_at = now() - interval '25 hours' where tenant_id = $1 and id = $2", late).await.unwrap();
+    t.maintenance(&acme).await;
+    let verdict = t.action(&asha, late, "verify", json!({})).await;
+    assert_eq!(
+        (verdict["status"].clone(), verdict["valid"].clone(), verdict["seal"]["valid"].clone(), verdict["seal"]["timestamp"].clone()),
+        (json!("Completed"), json!(true), json!(true), Value::Null),
+        "{verdict}"
+    );
+}

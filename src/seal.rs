@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// Hours after the last signature after which a seal is made without the time-stamping authority's stamp.
+pub const UNSTAMPED_AFTER_HOURS: i64 = 24;
+
 /// A request an older release let complete without its seal (the database now refuses it, `sign_completed_is_sealed`,
 /// but rows from before are not checked): Completed, with no sealed PDF or no hash of it.
 pub fn legacy(doc: &Doc) -> bool {
@@ -44,7 +47,15 @@ pub async fn seal(k: &Kernel, tenant: Uuid, request: Uuid) -> Result<bool> {
         return Ok(false);
     }
     let trail = event::list(&mut tx, tenant, request).await?;
-    let settings = settings::load(k, &sys, &mut tx).await?;
+    let mut settings = settings::load(k, &sys, &mut tx).await?;
+    // A day after the last signature with the seal still not made (the time-stamping authority out of reach), the seal is
+    // made without a time stamp, and the certificate says so: a document is never held back for ever by the authority.
+    // ponytail: past the day the authority is not tried again even if it is back; try it first if that matters.
+    let last_signed = rows(&doc, "signers").iter().filter_map(|r| time(r, "signed_at")).max();
+    if settings.timestamp_connection.is_some() && last_signed.is_some_and(|t| now() - t > chrono::Duration::hours(UNSTAMPED_AFTER_HOURS)) {
+        tracing::warn!(tenant = %tenant, %request, "sealing without a time stamp: the authority was out of reach for a day");
+        settings.timestamp_connection = None;
+    }
     let sender = notice::sender_of(&mut tx, tenant, &doc).await?;
     // The workspace's seal key (made now if this is the first seal), unless it chose none.
     let digital = match crate::seal_key::load(k, &mut tx, tenant).await {
