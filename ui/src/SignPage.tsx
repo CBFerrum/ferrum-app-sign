@@ -234,6 +234,22 @@ export function SigningPage() {
 
 // ───────────────────────── the page's frame ─────────────────────────
 
+/** Text drawn by the browser, which shapes any script, as a PNG data URL: typed marks in italic ink, values in black. */
+function drawText(text: string, typed: boolean): string | null {
+  const c = document.createElement("canvas");
+  const g = c.getContext("2d");
+  if (!g) return null;
+  const font = `${typed ? "italic " : ""}48px sans-serif`;
+  g.font = font;
+  c.width = Math.min(2000, Math.max(20, Math.ceil(g.measureText(text).width) + 16));
+  c.height = 72;
+  g.font = font;
+  g.fillStyle = typed ? "#14338c" : "#000000";
+  g.textBaseline = "middle";
+  g.fillText(text, 8, 36);
+  return c.toDataURL("image/png");
+}
+
 function Frame({ children }: { children: ReactNode }) {
   const workspace = bootstrap()?.workspace.name;
   return (
@@ -447,7 +463,7 @@ export function Ready({
     setBusy(true);
     setError(null);
     try {
-      const r = await call("/sign", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(signBody(fields, entry)) });
+      const r = await call("/sign", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(signBody(fields, entry, { name: signer.name, draw: drawText })) });
       const body = await r.json().catch(() => null);
       if (r.ok) return onSigned(typeof body?.request_status === "string" ? body.request_status : null);
       if (r.status === 422) {

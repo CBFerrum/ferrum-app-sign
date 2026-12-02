@@ -2880,3 +2880,71 @@ async fn qualified() {
     assert_eq!(status, 200);
     assert_eq!(t.get(&asha, "SignRequest", plain).await["status"], json!("Completed"));
 }
+
+#[test]
+fn a_typed_devanagari_signature_is_stamped_as_an_image_and_kept_as_text() {
+    run(any_script());
+}
+
+/// SGN-14: a typed mark or a value the PDF's fonts cannot show arrives with the browser's drawing of it: the drawing is
+/// stamped, the text is kept (signer, field value, trail); a drawing sent for text the fonts show is ignored.
+async fn any_script() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let pdf = contract_pdf("Scripts");
+    let request = |who: &str| {
+        let (t, asha, pdf, who) = (&t, &asha, pdf.clone(), who.to_string());
+        async move {
+            let d = json!({"title": "Scripts", "document": t.upload(asha, "s.pdf", &pdf).await,
+                "signers": [{"role": "Client", "name": who, "email": "client@client.test"}],
+                "fields": [field("Client", "Signature", "S", 1, 72, 600, 200, 50), field("Client", "Name", "N", 1, 72, 660, 200, 20),
+                           json!({"role": "Client", "field_type": "Text", "label": "Greeting", "page": 1, "x": 72, "y": 700, "width": 200, "height": 20, "required": false})]});
+            let id = uid(&t.k.insert(asha, "SignRequest", obj(d)).await.unwrap());
+            let sent = t.action(asha, id, "send", json!({})).await;
+            (id, token_of(sent["signers"][0]["url"].as_str().unwrap()))
+        }
+    };
+    // What is kept on the hidden columns: the signer's image and text, and each field's drawing.
+    let schema = acme.admin.schema.entity("SignRequest").unwrap();
+    let (signers, fields) = (ferrum_kernel::ddl::q(&schema.children["signers"].table), ferrum_kernel::ddl::q(&schema.children["fields"].table));
+    let kept = |id: Uuid| {
+        let (t, acme, signers, fields) = (&t, &acme, signers.clone(), fields.clone());
+        async move {
+            let mut tx = t.k.db.tenant_tx(acme.id).await.unwrap();
+            let (text, image): (Option<String>, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select signature_text, signature_image is not null from {signers} where tenant_id = $1 and parent_id = $2"
+            )))
+            .bind(acme.id)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            let drawn: Vec<(String, bool)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("select label, value_image is not null from {fields} where tenant_id = $1 and parent_id = $2")))
+                    .bind(acme.id)
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap();
+            tx.commit().await.unwrap();
+            let drawing = |label: &str| drawn.iter().any(|(l, d)| l == label && *d);
+            (json!(text), image, drawing("N"), drawing("Greeting"), t.get(&t.sys(acme), "SignRequest", id).await["status"].clone())
+        }
+    };
+    let (id, token) = request("राम शर्मा").await;
+    let greeting = field_id(&t.get(&asha, "SignRequest", id).await, "Greeting");
+    let name = field_id(&t.get(&asha, "SignRequest", id).await, "N");
+    let body = json!({"consent": true, "signature": {"text": "राम", "image": drawn(240, 60)}, "values": {greeting.clone(): "नमस्ते"},
+        "images": {name: drawn(200, 20), greeting: drawn(200, 20)}});
+    let (status, done) = t.sign(&acme, &token, None, body).await.unwrap();
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(kept(id).await, (json!("राम"), true, true, true, json!("Completed")), "the text is kept and the drawings are stamped");
+
+    let (id, token) = request("Ram Sharma").await;
+    let greeting = field_id(&t.get(&asha, "SignRequest", id).await, "Greeting");
+    let body = json!({"consent": true, "signature": {"text": "Ram", "image": drawn(240, 60)}, "values": {greeting.clone(): "Hello"},
+        "images": {greeting: drawn(200, 20)}});
+    t.sign(&acme, &token, None, body).await.unwrap();
+    assert_eq!(kept(id).await, (json!("Ram"), false, false, false, json!("Completed")), "a drawing of text the fonts show is ignored");
+}

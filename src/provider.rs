@@ -608,6 +608,7 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
             signature: Some(Ink::Typed(s(&signer, "name").unwrap_or_default().to_string())),
             initials: None,
             values,
+            images: Vec::new(),
             method: Some(format!(
                 "signed digitally through {} ({}, {})",
                 provider.name,

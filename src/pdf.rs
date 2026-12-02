@@ -219,6 +219,12 @@ pub fn win_ansi(c: char) -> u8 {
     }
 }
 
+/// Whether the standard fonts show every character of `text` (WinAnsi; Latin Extended-A as base letters). Text they cannot
+/// show (Devanagari, Arabic, …) is drawn by the signer's browser and stamped as an image (SGN-14).
+pub fn shows(text: &str) -> bool {
+    text.chars().filter(|c| !c.is_control()).all(|c| c == '?' || win_ansi(c) != b'?')
+}
+
 /// Text as WinAnsi bytes for a standard font (control characters dropped).
 pub fn encode(text: &str) -> Vec<u8> {
     text.chars().filter(|c| !c.is_control() || *c == '\t').map(win_ansi).collect()
@@ -737,6 +743,16 @@ pub fn with_signature_page(original: Vec<u8>, labels: &[String], size: PageSize)
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn text_outside_winansi_is_known() {
+        for latin in ["Zoë Ørsted", "Łukasz Żółw", "what?", "Ștefan", "€ 5"] {
+            assert!(super::shows(latin), "{latin}");
+        }
+        for other in ["राम शर्मा", "محمد", "李雷", "Zoë 李"] {
+            assert!(!super::shows(other), "{other}");
+        }
+    }
+
     use super::*;
 
     /// A PDF with the given `(width, height, rotate)` pages: the first page's resources and media

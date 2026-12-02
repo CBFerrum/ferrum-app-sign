@@ -340,6 +340,8 @@ pub async fn document(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, n: 
 pub(crate) enum Ink {
     Drawn(String),
     Typed(String),
+    /// Typed in a script the standard fonts cannot show: the browser's drawing of it (stamped) and the text (kept).
+    Rendered(String, String),
 }
 
 fn ink(v: Option<&Value>, what: &str) -> std::result::Result<Option<Ink>, FieldError> {
@@ -352,7 +354,16 @@ fn ink(v: Option<&Value>, what: &str) -> std::result::Result<Option<Ink>, FieldE
                 Ok(Some(Ink::Drawn(url.to_string())))
             }
             (None, Some(t)) => Ok(Some(Ink::Typed(signature::typed(t).map_err(bad)?))),
-            _ => Err(bad("send either {\"image\": \"data:image/png;base64,...\"} or {\"text\": \"...\"}".into())),
+            // Typed text with the browser's drawing of it: the drawing is kept only when the fonts cannot show the text.
+            (Some(url), Some(t)) => {
+                let t = signature::typed(t).map_err(bad)?;
+                if pdf::shows(&t) {
+                    return Ok(Some(Ink::Typed(t)));
+                }
+                signature::decode(&signature::png_bytes(url).map_err(bad)?).map_err(bad)?;
+                Ok(Some(Ink::Rendered(url.to_string(), t)))
+            }
+            _ => Err(bad("send {\"image\": \"data:image/png;base64,...\"}, {\"text\": \"...\"} or both".into())),
         },
         Some(_) => Err(bad("send either {\"image\": ...} or {\"text\": ...}".into())),
     }
@@ -363,6 +374,8 @@ pub(crate) struct Submission {
     pub(crate) signature: Option<Ink>,
     pub(crate) initials: Option<Ink>,
     pub(crate) values: Vec<(Uuid, String)>,
+    /// Drawings of values the standard fonts cannot show, by field: stamped instead of the text (SGN-14).
+    pub(crate) images: Vec<(Uuid, String)>,
     /// How they signed, for the trail, when not drawn or typed on the page (a digital signature).
     pub(crate) method: Option<String>,
 }
@@ -379,6 +392,12 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
         Some(Value::Object(m)) => m,
         Some(_) => return Err(Error::field("values", "must be an object of field id → value")),
     };
+    let images = match body.get("images") {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(Error::field("images", "must be an object of field id → PNG data URL")),
+    };
+    let mut drawings = Vec::new();
     for key in values.keys() {
         let entry = mine.iter().find(|f| s(f, "id") == Some(key.as_str()));
         if !entry.is_some_and(|f| matches!(s(f, "field_type"), Some("Text" | "Checkbox" | "Dropdown" | "Radio" | "Number" | "Attachment"))) {
@@ -399,7 +418,7 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
     }
     if has("Initials") && initials.is_none() {
         let from = match &signature {
-            Some(Ink::Typed(t)) => t.clone(),
+            Some(Ink::Typed(t) | Ink::Rendered(_, t)) => t.clone(),
             _ => s(&o.signer, "name").unwrap_or_default().to_string(),
         };
         let derived = signature::initials_of(&from);
@@ -418,11 +437,11 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
         let value = match s(f, "field_type") {
             Some("Signature") => signature.as_ref().map(|i| match i {
                 Ink::Drawn(_) => "Drawn signature".to_string(),
-                Ink::Typed(t) => t.clone(),
+                Ink::Typed(t) | Ink::Rendered(_, t) => t.clone(),
             }),
             Some("Initials") => initials.as_ref().map(|i| match i {
                 Ink::Drawn(_) => "Drawn initials".to_string(),
-                Ink::Typed(t) => t.clone(),
+                Ink::Typed(t) | Ink::Rendered(_, t) => t.clone(),
             }),
             Some("Name") => s(&o.signer, "name").map(str::to_string),
             Some("Date Signed") => Some(today.to_string()),
@@ -512,13 +531,27 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
                 }
             }),
         };
+        // A value the fonts cannot show is stamped as the browser drew it; a drawing of text they show is ignored.
+        if let (Some(v), Some(url)) = (&value, images.get(fid.to_string().as_str())) {
+            match (url.as_str(), matches!(s(f, "field_type"), Some("Name" | "Text" | "Dropdown"))) {
+                (Some(url), true) if !pdf::shows(v) => match signature::png_bytes(url).and_then(|b| signature::decode(&b)) {
+                    Ok(_) => drawings.push((fid, url.to_string())),
+                    Err(m) => errors.push(at(&m)),
+                },
+                (Some(_), true) => {}
+                _ => errors.push(at("takes a drawing only of its text, as a PNG data URL")),
+            }
+        }
         match value {
             Some(v) => out.push((fid, v)),
             None if required && s(f, "field_type") == Some("Text") => errors.push(at("is required")),
             None => {}
         }
     }
-    if errors.is_empty() { Ok(Submission { signature, initials, values: out, method: None }) } else { Err(Error::Validation(errors)) }
+    if let Some(key) = images.keys().find(|k| !mine.iter().any(|f| s(f, "id") == Some(k.as_str()))) {
+        errors.push(FieldError::new(format!("images.{key}"), "is not one of your fields"));
+    }
+    if errors.is_empty() { Ok(Submission { signature, initials, values: out, images: drawings, method: None }) } else { Err(Error::Validation(errors)) }
 }
 
 /// A Number field's value: a decimal with at most the field's places, within its bounds, as text without trailing zeros.
@@ -611,6 +644,10 @@ pub(crate) async fn apply_signature(k: &Kernel, sys: &Ctx, tx: &mut Tx, o: &Open
         match mark {
             Some(Ink::Drawn(url)) => values[format!("{kind}_image")] = json!(url),
             Some(Ink::Typed(t)) => values[format!("{kind}_text")] = json!(t),
+            Some(Ink::Rendered(url, t)) => {
+                values[format!("{kind}_image")] = json!(url);
+                values[format!("{kind}_text")] = json!(t);
+            }
             None => {}
         }
     }
@@ -618,6 +655,9 @@ pub(crate) async fn apply_signature(k: &Kernel, sys: &Ctx, tx: &mut Tx, o: &Open
     set_signer(k, sys, tx, sid, values).await?;
     for (fid, v) in &plan.values {
         k.set_child_values_tx(sys, tx, "SignRequest", "fields", *fid, obj(json!({"value": v}))).await?;
+    }
+    for (fid, url) in &plan.images {
+        k.set_child_values_tx(sys, tx, "SignRequest", "fields", *fid, obj(json!({"value_image": url}))).await?;
     }
     let actor = s(&o.signer, "email").unwrap_or_default().to_string();
     let method = match (&plan.method, &plan.signature) {
