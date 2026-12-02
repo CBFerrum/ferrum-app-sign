@@ -76,6 +76,19 @@ pub async fn workspace_seal(k: &Kernel, tenant: uuid::Uuid) -> ferrum_kernel::Re
     found.map(|s| s.certificate_sha256()).transpose()
 }
 
+/// A seal key (PKCS#8 PEM, P-384 or P-256) and a self-signed certificate for it, as Set Seal takes them. For tests.
+#[doc(hidden)]
+pub fn made_seal(p384: bool) -> (String, String) {
+    use x509_cert::der::EncodePem;
+    let key = if p384 {
+        seal_key::Key::P384(p384::ecdsa::SigningKey::random(&mut p384::elliptic_curve::rand_core::OsRng))
+    } else {
+        seal_key::Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng))
+    };
+    let cert = seal_key::self_signed(&key, "Made").expect("a certificate");
+    (key.pem().expect("a key"), cert.to_pem(x509_cert::der::pem::LineEnding::LF).expect("a certificate"))
+}
+
 /// This app's reports.
 pub fn reports() -> Vec<Arc<dyn ReportSource>> {
     vec![Arc::new(reports::SignReports)]

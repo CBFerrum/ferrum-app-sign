@@ -30,7 +30,7 @@
       permission: write
       confirm: "Every document sealed from now on is sealed with this key and certificate. Continue?"
       params:
-        - {name: seal_key, type: secret, label: Seal Key, required: true, description: "The private key, PKCS#8 PEM, on curve P-256 or P-384 (RSA keys are not accepted)"}
+        - {name: seal_key, type: text, secret: true, label: Seal Key, required: true, description: "The private key, PKCS#8 PEM, on curve P-256 or P-384 (RSA keys are not accepted)"}
         - {name: seal_certificate, type: text, label: Certificate, required: true, description: "PEM: the certificate for that key and its chain, the key's own certificate first"}
       contract:
         effect: transactional_action

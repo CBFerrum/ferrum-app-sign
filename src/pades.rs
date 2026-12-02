@@ -12,7 +12,7 @@ use p256::pkcs8::DecodePublicKey;
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 use x509_cert::attr::Attribute;
-use x509_cert::der::asn1::{ObjectIdentifier, OctetString, SetOfVec, UtcTime};
+use x509_cert::der::asn1::{ObjectIdentifier, OctetString, SetOfVec};
 use x509_cert::der::{Any, Decode, Encode, Sequence};
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
@@ -286,10 +286,7 @@ pub fn begin(pdf: &[u8], seal: &SealKey, trail: &[u8], time: DateTime<Utc>) -> s
     for a in [
         attribute("1.2.840.113549.1.9.3", any(&oid("1.2.840.113549.1.7.1")))?,
         attribute("1.2.840.113549.1.9.4", any(&OctetString::new(covered).map_err(|e| e.to_string())?))?,
-        attribute(
-            "1.2.840.113549.1.9.5",
-            any(&UtcTime::from_unix_duration(std::time::Duration::from_secs(time.timestamp().max(0) as u64)).map_err(|e| e.to_string())?),
-        )?,
+        // No signing-time attribute: PAdES baseline forbids it (ETSI EN 319 142-1, 6.3); the time is the dictionary's `/M`.
         attribute("1.2.840.113549.1.9.16.2.47", any(&signing_certificate))?,
     ] {
         attributes.insert(a).map_err(|e| e.to_string())?;
@@ -370,7 +367,10 @@ fn trim_der(bytes: &[u8]) -> Option<&[u8]> {
         2 + first as usize
     } else {
         let n = (first & 0x7f) as usize;
-        2 + n + bytes.get(2..2 + n)?.iter().fold(0usize, |a, x| (a << 8) | *x as usize)
+        if n == 0 || n > 4 {
+            return None;
+        }
+        (2 + n).checked_add(bytes.get(2..2 + n)?.iter().fold(0usize, |a, x| (a << 8) | *x as usize))?
     };
     bytes.get(..total)
 }
@@ -455,6 +455,22 @@ mod tests {
         assert!(text.contains("[0 "), "{text}");
         assert!(out.windows(10).any(|w| w == b"/DocMDP\n  ".as_slice()) || String::from_utf8_lossy(&out).contains("DocMDP"), "the file is certified");
         assert!(String::from_utf8_lossy(&out).contains("audit-trail.json"), "the audit trail is embedded");
+    }
+
+    /// Review M2: the signed attributes are PAdES baseline's: content type, digest, signing certificate, and no signing time.
+    #[test]
+    fn the_signed_attributes_carry_no_signing_time() {
+        let out = begin(&sealed_pdf(), &seal(), b"{}", Utc::now()).unwrap().finish(None).unwrap();
+        // The contents are the gap between the ByteRange's two ranges, `<hex…>`.
+        let key = find_last(&out, b"/ByteRange").unwrap();
+        let open = key + out[key..].iter().position(|b| *b == b'[').unwrap();
+        let close = open + out[open..].iter().position(|b| *b == b']').unwrap();
+        let nums: Vec<usize> = std::str::from_utf8(&out[open + 1..close]).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
+        let der = hex::decode(&out[nums[1] + 1..nums[2] - 1]).unwrap();
+        let info = ContentInfo::from_der(trim_der(&der).unwrap()).unwrap();
+        let oids: Vec<String> = info.content.signer_infos.iter().next().unwrap().signed_attributes.iter().map(|a| a.oid.to_string()).collect();
+        assert_eq!(oids.len(), 3, "{oids:?}");
+        assert!(!oids.iter().any(|o| o == "1.2.840.113549.1.9.5"), "no signing time: {oids:?}");
     }
 
     #[test]

@@ -2181,6 +2181,43 @@ async fn richer_fields() {
 }
 
 #[test]
+fn an_upload_waits_for_the_signers_code() {
+    run(upload_after_code());
+}
+
+/// Review M3: where the request asks a signer for a one-time code, an attachment is stored only once the code is confirmed (a
+/// forwarded link stores nothing and cannot use up the signer's uploads).
+async fn upload_after_code() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let pdf = contract_pdf("Code first");
+    let channel: ferrum_kernel::messages::ChannelInput =
+        serde_json::from_value(json!({"kind": "text", "name": "Test", "description": {"test": true}})).unwrap();
+    t.k.save_message_channel(&acme.admin, None, &channel).await.expect("test channel");
+    let phone = "+4917044444444";
+    let req = json!({"title": "Code first", "document": t.upload(&asha, "c.pdf", &pdf).await, "verify_identity": "Text Code",
+        "signers": [{"role": "Signer", "name": "Ivy", "email": "ivy@loan.test", "phone": phone}],
+        "fields": [field("Signer", "Signature", "S", 1, 72, 600, 200, 50), choice("Signer", "Attachment", "ID", 380, json!({"accept": "png"}))]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(req)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let token = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    let att = field_id(&t.get(&asha, "SignRequest", id).await, "ID");
+    let path = format!("/signing/{token}/attachments/{att}");
+    let png = b"\x89PNG\r\n\x1a\n-not really an image-".to_vec();
+    let files = || t.scalar0::<i64>(&acme, "select count(*) from file_object");
+    let before = files().await;
+    let m = refused(t.site_with(&acme, "POST", &path, &[("x-file-name", "id.png")], png.clone()).await, "forbidden");
+    assert!(m.contains("confirm the code"), "{m}");
+    assert_eq!(files().await, before, "nothing is stored before the code");
+    let code = mailed_code(&t, &acme, &token, phone).await;
+    let (status, _) = t.json(&acme, "POST", &format!("/signing/{token}/verify"), None, Some(json!({"code": code}))).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(t.site_with(&acme, "POST", &path, &[("x-file-name", "id.png")], png).await.unwrap().status, 200, "with the code confirmed it is stored");
+    assert_eq!(files().await, before + 1);
+}
+
+#[test]
 fn several_documents_are_signed_and_sealed_in_one_request() {
     run(several_documents());
 }
@@ -2517,7 +2554,20 @@ async fn digital_seal() {
     assert!(m.contains("RSA keys are not accepted"), "{m}");
     refused(set(json!({"seal_key": foreign})).await, "invalid");
     refused(t.k.run_action(&asha, "SignSettings", settings, "set_seal", json!({"seal_key": foreign, "seal_certificate": certificate})).await, "forbidden");
-    assert_eq!(ferrum_app_sign::workspace_seal(&t.k, acme.id).await.unwrap(), Some(a), "the seal is as it was");
+    assert_eq!(ferrum_app_sign::workspace_seal(&t.k, acme.id).await.unwrap(), Some(a.clone()), "the seal is as it was");
+
+    // Review H1: a key set with Set Seal is a secret parameter: the audit log keeps it redacted, never the key.
+    let (key384, cert384) = ferrum_app_sign::made_seal(true);
+    let done = set(json!({"seal_key": key384, "seal_certificate": cert384})).await.unwrap();
+    assert!(done["sealed_by"].as_str().unwrap().contains("Sign seal"), "{done}");
+    let logged: i64 =
+        t.scalar(&acme, "select count(*) from audit_event where tenant_id = $1 and record_id = $2 and action = 'action:set_seal'", settings).await;
+    assert_eq!(logged, 1, "Set Seal is in the audit log");
+    let leaked: i64 =
+        t.scalar(&acme, "select count(*) from audit_event where tenant_id = $1 and $2::uuid is not null and diff::text like '%PRIVATE KEY%'", settings).await;
+    assert_eq!(leaked, 0, "no private key in any audit entry");
+    let now = ferrum_app_sign::workspace_seal(&t.k, acme.id).await.unwrap().unwrap();
+    assert_ne!(now, a, "the next seal is by the key set");
 
     // No seal chosen: the file is as it was before, signed by nobody.
     t.k.update(&mira, "SignSettings", settings, obj(json!({"seal": "None"})), None).await.unwrap();

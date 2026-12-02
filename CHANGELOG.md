@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.1
+
+Needs the same platform as 0.6.0. Package `sign` 0.3.5 (Set Seal's key parameter is declared secret). A security fix release
+of the digital seal (an independent review of 0.6.0).
+
+**Upgrade note: a seal key given with Set Seal before this release was recorded in the audit trail: replace the key and
+certificate** (Set Seal again with a new key; the audit trail is append-only and is not rewritten).
+
+- **The seal key never reaches the audit trail.** Set Seal's `seal_key` parameter was declared with a type the platform does not
+  know, so it was not secret: the audit log and the receipt's digest kept the key as given. It is now a secret parameter
+  (shown as redacted wherever it would be kept).
+- **Only a certificate for signing, in its dates, seals.** Set Seal and every seal refuse a certificate that has expired, is not yet
+  valid, or whose key usage allows neither digital signature nor non-repudiation (a seal then fails, the sender is told, and upkeep
+  retries until a Sign Manager sets a current one).
+- **PAdES baseline.** The seal's signed attributes no longer carry a signing time (the time is the signature dictionary's `/M`).
+- **An attachment waits for the code.** Where a request asks a signer for a one-time code, nothing they upload is stored until the
+  code is confirmed.
+- A crafted length in a stored seal is read with checked arithmetic.
+
 ## 0.6.0
 
 Needs the same platform as 0.5.3. Package `sign` 0.3.4 (new entities SignDocument, SignBulkSend, SignBulkRecipient; new fields on

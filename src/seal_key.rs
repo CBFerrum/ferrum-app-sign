@@ -180,6 +180,22 @@ fn parse(key_pem: &str, certificates_pem: &str) -> std::result::Result<SealKey, 
     if own.tbs_certificate.subject_public_key_info.to_der().map_err(|e| e.to_string())? != mine {
         return Err("the seal certificate is not for the seal key".into());
     }
+    // A seal made with a certificate out of its dates, or one not issued for signing, is refused by every checker: refuse it here.
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let validity = &own.tbs_certificate.validity;
+    if at < validity.not_before.to_unix_duration() {
+        return Err("the seal certificate is not valid yet".into());
+    }
+    if at > validity.not_after.to_unix_duration() {
+        return Err("the seal certificate has expired: a Sign Manager sets a current one with Set Seal".into());
+    }
+    let usage = own.tbs_certificate.extensions.iter().flatten().find(|e| e.extn_id == ObjectIdentifier::new_unwrap("2.5.29.15"));
+    if let Some(e) = usage {
+        let flags = KeyUsage::from_der(e.extn_value.as_bytes()).map_err(|e| format!("the seal certificate's key usage cannot be read ({e})"))?;
+        if !flags.0.contains(KeyUsages::DigitalSignature) && !flags.0.contains(KeyUsages::NonRepudiation) {
+            return Err("the seal certificate is not issued for signing (its key usage allows neither digital signature nor non-repudiation)".into());
+        }
+    }
     Ok(SealKey { key, chain })
 }
 
@@ -260,6 +276,33 @@ mod tests {
         assert!(check(&key.pem().unwrap(), &cert).is_ok());
         assert!(check(&key.pem().unwrap(), &foreign).unwrap_err().contains("not for the seal key"));
         assert!(check(&other.pem().unwrap(), &foreign).is_ok(), "a P-384 key works too");
+    }
+
+    /// `cert` changed by `edit` and signed again by `key`.
+    fn resigned(key: &Key, mut cert: Certificate, edit: impl FnOnce(&mut x509_cert::TbsCertificate)) -> String {
+        edit(&mut cert.tbs_certificate);
+        cert.signature = BitString::from_bytes(&key.sign(&cert.tbs_certificate.to_der().unwrap())).unwrap();
+        cert.to_pem(LineEnding::LF).unwrap()
+    }
+
+    /// Review M1: a certificate out of its dates, or not issued for signing, is refused when set (and at a seal).
+    #[test]
+    fn an_expired_or_non_signing_certificate_is_refused() {
+        let key = Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
+        let pem = key.pem().unwrap();
+        let cert = self_signed(&key, "Acme").unwrap();
+        let when = |secs: u64| x509_cert::time::Time::UtcTime(x509_cert::der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(secs)).unwrap());
+        let expired = resigned(&key, cert.clone(), |t| t.validity = Validity { not_before: when(1_000_000_000), not_after: when(1_500_000_000) });
+        assert!(check(&pem, &expired).unwrap_err().contains("expired"));
+        let early = resigned(&key, cert.clone(), |t| t.validity = Validity { not_before: when(2_000_000_000), not_after: when(2_100_000_000) });
+        assert!(check(&pem, &early).unwrap_err().contains("not valid yet"));
+        let ca_only = resigned(&key, cert.clone(), |t| {
+            let usage = KeyUsage(KeyUsages::KeyCertSign.into()).to_der().unwrap();
+            t.extensions =
+                Some(vec![Extension { extn_id: ObjectIdentifier::new_unwrap("2.5.29.15"), critical: true, extn_value: OctetString::new(usage).unwrap() }]);
+        });
+        assert!(check(&pem, &ca_only).unwrap_err().contains("not issued for signing"));
+        assert!(check(&pem, &resigned(&key, cert, |t| t.extensions = None)).is_ok(), "no key usage at all is not a refusal");
     }
 
     #[test]
