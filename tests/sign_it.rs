@@ -2605,3 +2605,278 @@ async fn digital_seal() {
     let verdict = t.action(&asha, plain, "verify", json!({})).await;
     assert_eq!((verdict["valid"].clone(), verdict["seal"].clone()), (json!(true), Value::Null), "{verdict}");
 }
+
+// ───────────────────────────── S11-G6: providers ─────────────────────────────
+
+/// What the stand-in services saw: the PKCE verifiers sent with codes, and how many hashes were signed.
+#[derive(Default)]
+struct Seen {
+    verifiers: Vec<String>,
+    signed: usize,
+}
+
+/// A remote signing service (Cloud Signature Consortium API v2) and an OpenID Connect provider standing in on one local
+/// port: tokens for any code, one credential whose certificate is `cert_der`, `signHash` signing with `key`, and a person.
+async fn stand_in(key: p256::ecdsa::SigningKey, cert_der: Vec<u8>) -> (String, Arc<Mutex<Seen>>) {
+    use p256::ecdsa::signature::hazmat::PrehashSigner;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let (head, body) = loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break (String::new(), Vec::new());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let len: usize = head
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break (head, buf[end + 4..end + 4 + len].to_vec());
+                }
+            };
+            let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let text = String::from_utf8_lossy(&body).to_string();
+            let answer = if path.ends_with("/token") {
+                let verifier = text.split('&').find_map(|p| p.strip_prefix("code_verifier=")).unwrap_or_default().to_string();
+                kept.lock().unwrap().verifiers.push(verifier);
+                json!({"access_token": "stand-in-token", "token_type": "Bearer"})
+            } else if path.ends_with("/credentials/list") {
+                json!({"credentialIDs": ["cred-1"], "credentialInfos": [{"cert": {"certificates": [STANDARD.encode(&cert_der)]}}]})
+            } else if path.ends_with("/signatures/signHash") {
+                let asked: Value = serde_json::from_str(&text).unwrap_or_default();
+                let hash = STANDARD.decode(asked["hashes"][0].as_str().unwrap_or_default()).unwrap_or_default();
+                let sig: p256::ecdsa::Signature = key.sign_prehash(&hash).unwrap();
+                kept.lock().unwrap().signed += 1;
+                json!({"signatures": [STANDARD.encode(sig.to_der().as_bytes())]})
+            } else if path.ends_with("/userinfo") {
+                json!({"sub": "person-42", "name": "Ivy Identity"})
+            } else {
+                json!({"error": "not here"})
+            };
+            let body = answer.to_string();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// A provider connection on the stand-in, as a workspace makes it from Sign's templates.
+fn provider_connection(name: &str, base: &str, role: &str) -> ferrum_kernel::connections::ConnectionInput {
+    let form = json!({"grant_type": "authorization_code", "code": "{{ inputs.code }}", "redirect_uri": "{{ inputs.redirect_uri }}",
+        "code_verifier": "{{ inputs.verifier }}", "client_id": "{{ secret.client_id }}"});
+    let bearer = json!({"authorization": "Bearer {{ inputs.access_token }}"});
+    let description = json!({
+        "base": base, "apps": ["sign"],
+        "meta": {"sign": {"role": role, "returns": "raw_signature", "client_id": "sign-client", "assurance": "qualified", "placeholder_bytes": 16384,
+            "identify": format!("{base}/oauth2/authorize?client_id={{client_id}}&redirect_uri={{redirect_uri}}&state={{state}}&code_challenge={{challenge}}"),
+            "authorize": format!("{base}/oauth2/authorize?credentialID={{credential}}&hash={{hash}}&state={{state}}&code_challenge={{challenge}}")}},
+        "operations": {
+            "token": {"method": "POST", "path": "/oauth2/token", "form": form, "result": {"access_token": "/access_token"}, "inputs": ["code", "redirect_uri", "verifier"], "changes": false},
+            "credentials": {"method": "POST", "path": "/credentials/list", "headers": bearer, "body": "{\"credentialInfo\": true}",
+                "result": {"credential": "/credentialIDs/0", "chain": "/credentialInfos/0/cert/certificates"}, "inputs": ["access_token"], "changes": false},
+            "sign_hash": {"method": "POST", "path": "/signatures/signHash", "headers": bearer,
+                "body": "{\"credentialID\": {{ inputs.credential | json }}, \"hashes\": [{{ inputs.hash | json }}], \"signAlgo\": {{ inputs.algo | json }}}",
+                "result": {"signature": "/signatures/0"}, "inputs": ["access_token", "credential", "hash", "algo"], "changes": true, "idempotency_header": "Idempotency-Key"},
+            "userinfo": {"method": "GET", "path": "/userinfo", "headers": bearer, "result": {"subject": "/name", "reference": "/sub"}, "inputs": ["access_token"], "changes": false},
+        }
+    });
+    serde_json::from_value(json!({"name": name, "label": name, "description": description, "secrets": {"client_id": "sign-client"}, "enabled": true}))
+        .expect("a connection")
+}
+
+/// A query parameter of an address.
+fn param(url: &str, name: &str) -> String {
+    url.split(['?', '&']).find_map(|p| p.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{name} in {url}")).to_string()
+}
+
+#[test]
+fn a_qualified_signer_signs_in_two_phases() {
+    run(qualified());
+}
+
+/// S11-G6: Advanced and Qualified through a trust service, and identity through a provider. Sending refuses what a digital
+/// signature cannot carry; each signer confirms who they are (their certificate), then approves their signature, which Sign
+/// checks with that certificate before the revision becomes the working document; a replayed or stale return does nothing;
+/// the last signature completes the request with the signed document as it is and a separate certificate the workspace
+/// seals. A signer whose check is Provider is confirmed by the identity provider, on the trail and the certificate.
+async fn qualified() {
+    use p256::pkcs8::DecodePrivateKey;
+    use x509_cert::der::{DecodePem, Encode};
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (key_pem, cert_pem) = ferrum_app_sign::made_seal(false);
+    let key = p256::ecdsa::SigningKey::from_pkcs8_pem(&key_pem).unwrap();
+    let cert_der = x509_cert::Certificate::from_pem(cert_pem.as_bytes()).unwrap().to_der().unwrap();
+    let (base, seen) = stand_in(key, cert_der).await;
+    t.k.save_connection_def(&acme.admin, None, &provider_connection("qtsp", &base, "signing")).await.expect("the trust service");
+    t.k.save_connection_def(&acme.admin, None, &provider_connection("idp", &base, "identity")).await.expect("the identity provider");
+    let pdf = contract_pdf("Qualified");
+    let both = |a: &str, b: &str| {
+        json!([{"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}, {"role": "Ben", "name": "Ben Berg", "email": "ben@client.test", "signing_order": 2}])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                r["role"] = json!(if r["role"] == json!("Ana") { a } else { b });
+                r
+            })
+            .collect::<Vec<_>>()
+    };
+    let draft = |extra: Value| {
+        let (t, asha) = (&t, &asha);
+        let pdf = pdf.clone();
+        async move {
+            let mut d = json!({"title": "Qualified", "document": t.upload(asha, "q.pdf", &pdf).await, "signature_level": "Qualified", "signing_provider": "qtsp",
+                "signers": both("Ana", "Ben"),
+                "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50), field("Ana", "Name", "AN", 1, 72, 660, 200, 20),
+                           field("Ben", "Signature", "B", 1, 320, 600, 200, 50), field("Ben", "Date Signed", "BD", 1, 320, 660, 200, 20)]});
+            for (k, v) in extra.as_object().unwrap() {
+                d[k] = v.clone();
+            }
+            uid(&t.k.insert(asha, "SignRequest", obj(d)).await.unwrap())
+        }
+    };
+
+    // Sending refuses what a digital signature cannot carry.
+    for (extra, why) in [
+        (json!({"signing_mode": "Parallel"}), "Sequential"),
+        (json!({"signing_provider": "idp"}), "only confirms"),
+        (json!({"signing_provider": "nobody"}), "does not exist"),
+        (
+            json!({"fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50), field("Ana", "Text", "T", 1, 72, 660, 200, 20), field("Ben", "Signature", "B", 1, 320, 600, 200, 50)]}),
+            "only Signature",
+        ),
+    ] {
+        let id = draft(extra).await;
+        let m = refused(t.k.run_action(&asha, "SignRequest", id, "send", json!({})).await, "invalid");
+        assert!(m.contains(why), "{why}: {m}");
+    }
+
+    // The details of a request's events of one kind, joined.
+    let details = |request: Uuid, event: &'static str| {
+        let (t, acme) = (&t, &acme);
+        async move {
+            let mut tx = t.k.db.tenant_tx(acme.id).await.unwrap();
+            let v: Vec<Option<String>> =
+                sqlx::query_scalar("select details from e_sign_event where tenant_id = $1 and request = $2 and event = $3 order by seq")
+                    .bind(acme.id)
+                    .bind(request)
+                    .bind(event)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .unwrap();
+            tx.commit().await.unwrap();
+            v.into_iter().flatten().collect::<Vec<_>>().join(" | ")
+        }
+    };
+    let id = draft(json!({})).await;
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let link = |role: &str| token_of(sent["signers"].as_array().unwrap().iter().find(|l| l["role"] == json!(role)).unwrap()["url"].as_str().unwrap());
+    let ana = link("Ana");
+    let (_, view) = t.view(&acme, &ana, None).await.unwrap();
+    assert_eq!((view["provider"]["name"].clone(), view["provider"]["next"].clone()), (json!("qtsp"), json!(1)), "{view}");
+    let m = refused(t.sign(&acme, &ana, None, json!({"consent": true, "signature": {"text": "Ana"}})).await, "forbidden");
+    assert!(m.contains("digitally"), "{m}");
+
+    // Phase 1: who Ana is, and her certificate. The PKCE verifier the service gets is the challenge's.
+    let step = |token: &str| {
+        let (t, acme, token) = (&t, &acme, token.to_string());
+        async move { t.json(acme, "POST", &format!("/signing/{token}/provider/start"), None, Some(json!({}))).await.unwrap().1 }
+    };
+    let back = |state: &str| {
+        let (t, acme, state) = (&t, &acme, state.to_string());
+        async move {
+            let r = t.site(acme, "GET", &format!("/provider/return?state={state}&code=c-1"), None, vec![]).await.unwrap();
+            assert_eq!(r.status, 302);
+            r.headers.iter().find(|(k, _)| k == "location").unwrap().1.clone()
+        }
+    };
+    let first = step(&ana).await;
+    let url = first["redirect"].as_str().unwrap().to_string();
+    assert!(url.starts_with(&base), "the service's own host: {url}");
+    let state = param(&url, "state");
+    assert!(back(&state).await.ends_with("provider=done"));
+    let verifier = seen.lock().unwrap().verifiers.last().cloned().unwrap();
+    assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())), param(&url, "code_challenge"), "PKCE: the verifier matches the challenge");
+    let r = t.get(&asha, "SignRequest", id).await;
+    let ana_row = signer_row(&r, "Ana");
+    assert!(ana_row["certificate_subject"].as_str().unwrap().contains("Made Sign seal"), "{ana_row}");
+    assert_eq!((ana_row["provider_reference"].clone(), ana_row["assurance"].clone()), (json!("cred-1"), json!("qualified")));
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 1);
+    assert!(back(&state).await.ends_with("provider=done"), "a repeated phase 1 changes nothing");
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 1);
+
+    // Phase 2: the prepared revision's hash goes to the service, the signature comes back and is checked.
+    let second = step(&ana).await;
+    assert_eq!(second["phase"], json!(2));
+    let url = second["redirect"].as_str().unwrap().to_string();
+    assert_eq!(param(&url, "credentialID"), "cred-1");
+    let state2 = param(&url, "state");
+    assert!(back(&state2).await.ends_with("provider=done"));
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!((signer_row(&r, "Ana")["status"].clone(), r["status"].clone()), (json!("Signed"), json!("In Progress")));
+    assert!(details(id, "Signed").await.contains("signed digitally through qtsp"), "{}", details(id, "Signed").await);
+    // A replayed return does nothing: no second signature is asked or recorded.
+    let asked = seen.lock().unwrap().signed;
+    assert!(back(&state2).await.ends_with("provider=expired"));
+    assert_eq!((seen.lock().unwrap().signed, t.count(&acme, id, "Signed").await), (asked, 1));
+
+    // Ben: a prepared revision left too long is refused, and upkeep forgets it; started again, it completes the request.
+    let ben = link("Ben");
+    back(&param(step(&ben).await["redirect"].as_str().unwrap(), "state")).await;
+    let stale = param(step(&ben).await["redirect"].as_str().unwrap(), "state");
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    t.sql(
+        &acme,
+        &format!("update {signers} set pending_until = now() - interval '1 minute' where tenant_id = $1 and parent_id = $2 and pending_file is not null"),
+        id,
+    )
+    .await
+    .unwrap();
+    assert!(back(&stale).await.ends_with("provider=expired"));
+    assert_ne!(signer_row(&t.get(&asha, "SignRequest", id).await, "Ben")["status"], json!("Signed"), "a stale revision signs nothing");
+    t.maintenance(&acme).await;
+    assert!(signer_row(&t.get(&asha, "SignRequest", id).await, "Ben")["pending_file"].is_null(), "upkeep forgot the stale revision");
+    assert!(back(&param(step(&ben).await["redirect"].as_str().unwrap(), "state")).await.ends_with("provider=done"));
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!(r["status"], json!("Completed"), "{}", r["seal_error"]);
+    assert!(r["certificate_document"].is_string() && r["certificate_sha256"].is_string());
+    let verdict = t.action(&asha, id, "verify", json!({})).await;
+    assert_eq!(
+        (verdict["valid"].clone(), verdict["seal"]["valid"].clone(), verdict["certificate"]["ok"].clone()),
+        (json!(true), json!(true), json!(true)),
+        "{verdict}"
+    );
+    assert!(verdict["seal"]["subject"].as_str().unwrap().contains("Made Sign seal"), "the last signature is the signer's own: {verdict}");
+
+    // Identity only: a signer whose check is Provider signs as usual once the identity provider confirmed them.
+    let plain = {
+        let d = json!({"title": "Identity", "document": t.upload(&asha, "i.pdf", &pdf).await, "verify_identity": "Provider", "identity_provider": "idp",
+            "signers": [{"role": "Ivy", "name": "Ivy", "email": "ivy@client.test"}], "fields": [field("Ivy", "Signature", "I", 1, 72, 600, 200, 50)]});
+        uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap())
+    };
+    let sent = t.action(&asha, plain, "send", json!({})).await;
+    let ivy = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    refused(t.sign(&acme, &ivy, None, json!({"consent": true, "signature": {"text": "Ivy"}})).await, "forbidden");
+    assert!(back(&param(step(&ivy).await["redirect"].as_str().unwrap(), "state")).await.ends_with("provider=done"));
+    assert!(details(plain, "Identity Verified").await.contains("Ivy Identity"));
+    let (status, _) = t.sign(&acme, &ivy, None, json!({"consent": true, "signature": {"text": "Ivy"}})).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(t.get(&asha, "SignRequest", plain).await["status"], json!("Completed"));
+}

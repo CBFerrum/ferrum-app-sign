@@ -20,6 +20,7 @@ mod keys;
 mod notice;
 mod pades;
 mod pdf;
+mod provider;
 mod reports;
 mod request;
 mod seal;

@@ -622,6 +622,60 @@ fn append_certificate(signed: Vec<u8>, paras: &[Para], size: PageSize, footer: &
     Ok(out)
 }
 
+/// A box in points from the top left of `page` as displayed, as a rectangle in the page's own space (an annotation's
+/// `/Rect`).
+pub fn user_rect(doc: &Document, page: ObjectId, b: [f64; 4]) -> Result<[f64; 4], String> {
+    if !(b[2] > 0.0 && b[3] > 0.0 && b[0] >= 0.0 && b[1] >= 0.0) {
+        return Err("a field box is empty or negative".into());
+    }
+    let g = geometry(doc, page)?;
+    let (x, y) = (b[0], g.size().height - b[1] - b[3]);
+    let c = g.ctm();
+    let at = |dx: f64, dy: f64| (c[0] * dx + c[2] * dy + c[4], c[1] * dx + c[3] * dy + c[5]);
+    let (p, q) = (at(x, y), at(x + b[2], y + b[3]));
+    Ok([p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)])
+}
+
+/// The look of a digital signature's box, `w` × `h`: its lines in ink blue, each as large as fits.
+pub fn appearance(w: f64, h: f64, lines: &[String]) -> Stream {
+    let rows = lines.len().max(1) as f64;
+    let mut content = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let size = fit_text(line, w, h / rows).unwrap_or(MIN_FONT);
+        let y = h - (i as f64 + 1.0) * h / rows + (h / rows - size * CAP_HEIGHT) / 2.0;
+        content.push_str(&format!("BT /F1 {} Tf 0.08 0.2 0.55 rg {} {} Td <{}> Tj ET\n", num(size), num(padding(w)), num(y), hex::encode(encode(line))));
+    }
+    let mut fonts = Dictionary::new();
+    fonts.set("F1", font_dict("Helvetica"));
+    let mut resources = Dictionary::new();
+    resources.set("Font", fonts);
+    let mut dict = Dictionary::new();
+    dict.set("Type", Object::Name(b"XObject".to_vec()));
+    dict.set("Subtype", Object::Name(b"Form".to_vec()));
+    dict.set("BBox", vec![Object::Integer(0), Object::Integer(0), Object::Real(w as f32), Object::Real(h as f32)]);
+    dict.set("Resources", resources);
+    compressed(dict, content.into_bytes())
+}
+
+/// A PDF of certificate pages alone (A4), for a document whose own pages carry digital signatures and must not change.
+pub fn certificate_only(paras: &[Para], footer: &str) -> Result<Vec<u8>, String> {
+    let mut doc = Document::with_version("1.7");
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Kids", Vec::<Object>::new());
+    pages.set("Count", 0i64);
+    let pages_id = doc.add_object(pages);
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", pages_id);
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog_id);
+    doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
+    let mut empty = Vec::new();
+    doc.save_to(&mut empty).map_err(|e| format!("the certificate could not be written ({e})"))?;
+    append_certificate(empty, paras, PageSize { width: 595.28, height: 841.89 }, footer)
+}
+
 // ───────────────────────────── a signature page ─────────────────────────────
 
 /// Where the `n`th signer's signature box (from 0) sits on a signature page of width `width`: two columns, rows

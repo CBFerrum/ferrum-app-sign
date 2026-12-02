@@ -29,6 +29,7 @@ pub async fn run(k: &Kernel, tenant: Uuid) -> Result<()> {
         ("bulk sending", crate::bulk::send_due(k, &ctx).await),
         ("sealing", reseal(k, &ctx).await),
         ("seal check", check_seals(k, &ctx).await),
+        ("provider steps", crate::provider::forget_stale(k, &ctx).await),
     ];
     for (step, outcome) in steps {
         match outcome {

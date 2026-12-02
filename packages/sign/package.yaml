@@ -107,6 +107,80 @@ connections:
           inputs: [request_file]
           changes: false
 
+  # Advanced and Qualified signatures (S11-G6): a remote signing service on the Cloud Signature Consortium API v2. A
+  # workspace copies it, sets its base, client id and addresses (meta.sign) and its secrets client_id, client_secret.
+  - name: sign_remote_signing
+    label: Remote signing service (Cloud Signature Consortium API v2)
+    description:
+      base: https://qtsp.invalid/csc/v2
+      apps: [sign]
+      meta:
+        sign:
+          role: signing
+          returns: raw_signature
+          identify: "https://qtsp.invalid/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope=service&state={state}&code_challenge={challenge}&code_challenge_method=S256"
+          authorize: "https://qtsp.invalid/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope=credential&credentialID={credential}&numSignatures=1&hash={hash}&hashAlgorithmOID=2.16.840.1.101.3.4.2.1&state={state}&code_challenge={challenge}&code_challenge_method=S256"
+          client_id: set-by-the-workspace
+          assurance: qualified
+          placeholder_bytes: 24576
+      operations:
+        token:
+          label: Exchange the signer's code for a token
+          method: POST
+          path: /oauth2/token
+          form: {grant_type: authorization_code, code: "{{ inputs.code }}", redirect_uri: "{{ inputs.redirect_uri }}", code_verifier: "{{ inputs.verifier }}", client_id: "{{ secret.client_id }}", client_secret: "{{ secret.client_secret }}"}
+          result: {access_token: /access_token}
+          inputs: [code, redirect_uri, verifier]
+          changes: false
+        credentials:
+          label: The signer's signing credential and certificate chain
+          method: POST
+          path: /credentials/list
+          headers: {authorization: "Bearer {{ inputs.access_token }}"}
+          body: "{\"credentialInfo\": true, \"certificates\": \"chain\"}"
+          result: {credential: /credentialIDs/0, chain: /credentialInfos/0/cert/certificates}
+          inputs: [access_token]
+          changes: false
+        sign_hash:
+          label: Sign a hash with the signer's credential
+          method: POST
+          path: /signatures/signHash
+          headers: {authorization: "Bearer {{ inputs.access_token }}"}
+          body: "{\"credentialID\": {{ inputs.credential | json }}, \"hashes\": [{{ inputs.hash | json }}], \"hashAlgorithmOID\": \"2.16.840.1.101.3.4.2.1\", \"signAlgo\": {{ inputs.algo | json }}}"
+          result: {signature: /signatures/0}
+          inputs: [access_token, credential, hash, algo]
+          changes: true
+          idempotency_header: Idempotency-Key
+  # Who a signer is, confirmed by an OpenID Connect provider (signers whose check is Provider).
+  - name: sign_identity
+    label: Identity provider (OpenID Connect)
+    description:
+      base: https://idp.invalid
+      apps: [sign]
+      meta:
+        sign:
+          role: identity
+          identify: "https://idp.invalid/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope=openid%20profile&state={state}&code_challenge={challenge}&code_challenge_method=S256"
+          client_id: set-by-the-workspace
+          assurance: substantial
+      operations:
+        token:
+          label: Exchange the signer's code for a token
+          method: POST
+          path: /token
+          form: {grant_type: authorization_code, code: "{{ inputs.code }}", redirect_uri: "{{ inputs.redirect_uri }}", code_verifier: "{{ inputs.verifier }}", client_id: "{{ secret.client_id }}", client_secret: "{{ secret.client_secret }}"}
+          result: {access_token: /access_token}
+          inputs: [code, redirect_uri, verifier]
+          changes: false
+        userinfo:
+          label: Who the provider says the signer is
+          method: GET
+          path: /userinfo
+          headers: {authorization: "Bearer {{ inputs.access_token }}"}
+          result: {subject: /name, reference: /sub}
+          inputs: [access_token]
+          changes: false
+
 # What a request about another record says when it ends, for processes to wait on (the request's own
 # update says it too, for automations): {request, number, status, reference_entity, reference_id, sealed_document}, and a
 # voided request's reason.

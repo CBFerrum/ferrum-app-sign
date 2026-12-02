@@ -145,8 +145,8 @@
     - {name: action, type: select, options: [Sign, Receive a Copy], default: Sign, in_list: true, description: "A recipient who receives a copy signs nothing and gets the signed PDF when everyone has signed"}
     - {name: signing_group, type: data, max_length: 60, description: "Signers with the same group: any one of them signs for all of them"}
     - {name: phone, type: phone, description: "For a code sent by text message"}
-    - {name: verify_identity, type: select, options: [As Request, None, Email Code, Text Code], default: As Request,
-       description: "Before signing, the signer confirms a one-time code sent to their e-mail address or phone (As Request: the request's setting)"}
+    - {name: verify_identity, type: select, options: [As Request, None, Email Code, Text Code, Provider], default: As Request,
+       description: "Before signing, the signer confirms a one-time code sent to their e-mail address or phone, or signs in with the request's identity provider (As Request: the request's setting)"}
     - {name: access_code, type: data, max_length: 64, description: "Optional code the signer must also enter (tell them separately); kept only as a hash"}
     - {name: delivery, type: select, options: [Email, Link, In Person], default: Email, in_list: true,
        description: "Email: their link is mailed. Link: nothing is mailed; the app that asked opens the signing page for them with a link that lasts minutes (Signing Link). In Person: a person signed in at the screen hosts it on their device, saying they checked who signs"}
@@ -174,6 +174,16 @@
     - {name: submission_hash, type: data, read_only: true, hidden: true, no_copy: true}
     - {name: devices, type: json, read_only: true, hidden: true, no_copy: true, description: "Keyed hashes of the devices that opened the link (the last 20): a new one is in the trail"}
     - {name: attachments, type: json, read_only: true, no_copy: true, description: "Attachment fields: {field id: {file, name, size, sha256, uploads}}, what this signer uploaded"}
+    - {name: assurance, type: data, max_length: 100, read_only: true, no_copy: true, description: "What the provider said of its check (for example qualified, substantial)"}
+    - {name: provider_subject, type: data, max_length: 500, read_only: true, no_copy: true, description: "Who the provider says the signer is"}
+    - {name: provider_reference, type: data, max_length: 200, read_only: true, no_copy: true, description: "The provider's reference: the signing credential, or the person's id with an identity provider"}
+    - {name: certificate_subject, type: data, max_length: 500, read_only: true, no_copy: true, description: "Advanced and Qualified: the subject of the signer's certificate"}
+    - {name: certificate_issuer, type: data, max_length: 500, read_only: true, no_copy: true}
+    - {name: certificate_serial, type: data, max_length: 100, read_only: true, no_copy: true}
+    - {name: certificate_chain, type: text, max_length: 60000, read_only: true, hidden: true, no_copy: true, description: "PEM, from the trust service, the signer's certificate first"}
+    - {name: pending_file, type: data, max_length: 40, read_only: true, hidden: true, no_copy: true, description: "The revision prepared for this signer's digital signature, while they approve it"}
+    - {name: pending_digest, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true}
+    - {name: pending_until, type: datetime, read_only: true, hidden: true, no_copy: true}
 
 - name: SignRequest
   label: Sign Request
@@ -193,8 +203,16 @@
     - {name: page_count, type: int, read_only: true, no_copy: true}
     - {name: page_sizes, type: json, read_only: true, hidden: true, no_copy: true, description: "[[width, height], ...] of each page as displayed, in points"}
     - {name: signing_mode, type: select, options: [Sequential, Parallel], default: Sequential, required: true, in_filter: true}
-    - {name: verify_identity, type: select, options: [None, Email Code, Text Code],
-       description: "Every signer confirms a one-time code sent to their e-mail address or phone before signing (a signer's own setting wins). Empty: None, except for a request sent as it is made (from another app or a configured step), which asks for an Email Code"}
+    - {name: verify_identity, type: select, options: [None, Email Code, Text Code, Provider],
+       description: "Every signer confirms a one-time code sent to their e-mail address or phone, or signs in with the identity provider, before signing (a signer's own setting wins). Empty: None, except for a request sent as it is made (from another app or a configured step), which asks for an Email Code"}
+    - {name: signature_level, type: select, options: [Simple, Advanced, Qualified], default: Simple, required: true, in_filter: true,
+       description: "Simple: Sign's electronic signature with an audit trail. Advanced, Qualified: each signer signs digitally through the trust service below, one after another (Signature, Name and Date Signed fields only)"}
+    - {name: signing_provider, type: data, max_length: 63, description: "Advanced and Qualified: the connection of the trust service (made from the Remote signing service template)"}
+    - {name: identity_provider, type: data, max_length: 63, description: "The connection that confirms who signers are, for signers whose check is Provider (made from the Identity provider template)"}
+    - {name: working_document, type: attach, read_only: true, hidden: true, no_copy: true, description: "Advanced and Qualified: the document with every digital signature made so far"}
+    - {name: working_sha256, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true}
+    - {name: certificate_document, type: attach, read_only: true, no_copy: true, description: "Advanced and Qualified: the certificate of completion, a PDF of its own sealed by the workspace (the signed document's pages never change)"}
+    - {name: certificate_sha256, type: data, label: Certificate SHA-256, max_length: 64, read_only: true, no_copy: true}
     - {name: allow_reassign, type: check, description: "A signer may hand their signature over to someone else, saying why"}
     - {name: reminder_every_days, type: int, min: 0, max: 60, description: "Reminders for this request (empty: Sign Settings')"}
     - {name: max_reminders, type: int, min: 0, max: 20, description: "Reminders per signer for this request at most (empty: Sign Settings')"}
@@ -285,12 +303,13 @@
         completion: "The stored files and the audit trail are recomputed and compared; nothing changes"
   form:
     - {label: Request, fields: [title, status, signing_mode, expires_on, message]}
-    - {label: Signers' Identity and Reminders, collapsible: true, fields: [verify_identity, allow_reassign, reminder_every_days, max_reminders]}
+    - {label: Signers' Identity and Reminders, collapsible: true, fields: [verify_identity, identity_provider, allow_reassign, reminder_every_days, max_reminders]}
+    - {label: Digital Signature, collapsible: true, fields: [signature_level, signing_provider]}
     - {label: Document, fields: [document, document_name, page_count, document_sha256]}
     - {label: Signers, fields: [signers]}
     - {label: Fields, fields: [fields]}
     - {label: Linked Record, collapsible: true, fields: [reference_entity, reference_id, template]}
-    - {label: Result, fields: [sent_at, expires_at, completed_at, sealed_document, sealed_sha256, void_reason, sender_email]}
+    - {label: Result, fields: [sent_at, expires_at, completed_at, sealed_document, sealed_sha256, certificate_document, certificate_sha256, void_reason, sender_email]}
   list: {columns: [number, title, status, sent_at, expires_on], sort: created_at desc}
 
 - name: SignEvent
@@ -304,7 +323,7 @@
     - {name: request, type: link, to: SignRequest, required: true, on_delete: cascade, in_list: true, in_filter: true}
     - {name: seq, type: int, label: No., required: true, in_list: true}
     - {name: event, type: select, required: true, in_list: true, in_filter: true,
-       options: [Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned, Not Needed, Link Issued, Sealed, Seal Failed, Attachment Added]}
+       options: [Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned, Not Needed, Link Issued, Sealed, Seal Failed, Attachment Added, Provider Refused]}
     - {name: occurred_at, type: datetime, label: Time, required: true, in_list: true}
     - {name: role, type: data, max_length: 60}
     - {name: signer_name, type: data, max_length: 140}

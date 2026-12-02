@@ -38,6 +38,11 @@ impl Outbox {
         Ok(format!("{}/api/site/{}/sign/s/{token}", self.settings.public_url.as_deref().unwrap_or_default(), self.slug))
     }
 
+    /// An address of Sign's public routes (`provider/return`), absolute when the public URL is known.
+    pub fn site_url(&self, path: &str) -> String {
+        format!("{}/api/site/{}/sign/{path}", self.settings.public_url.as_deref().unwrap_or_default(), self.slug)
+    }
+
     /// A signer's page for `minutes` from now (never past the request's expiry), for a signer whose link is not mailed:
     /// the interface's page with the session (`?e=`), framed when `embed`. With its moment.
     pub fn session_link(&self, request: &Doc, signer: &Doc, minutes: i64, embed: bool) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
