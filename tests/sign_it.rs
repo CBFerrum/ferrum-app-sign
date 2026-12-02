@@ -2608,11 +2608,13 @@ async fn digital_seal() {
 
 // ───────────────────────────── S11-G6: providers ─────────────────────────────
 
-/// What the stand-in services saw: the PKCE verifiers sent with codes, and how many hashes were signed.
+/// What the stand-in services saw: the PKCE verifiers sent with codes, and how many hashes were signed. With `forge`, the
+/// service signs another hash than the one it was asked to.
 #[derive(Default)]
 struct Seen {
     verifiers: Vec<String>,
     signed: usize,
+    forge: bool,
 }
 
 /// A remote signing service (Cloud Signature Consortium API v2) and an OpenID Connect provider standing in on one local
@@ -2656,7 +2658,10 @@ async fn stand_in(key: p256::ecdsa::SigningKey, cert_der: Vec<u8>) -> (String, A
                 json!({"credentialIDs": ["cred-1"], "credentialInfos": [{"cert": {"certificates": [STANDARD.encode(&cert_der)]}}]})
             } else if path.ends_with("/signatures/signHash") {
                 let asked: Value = serde_json::from_str(&text).unwrap_or_default();
-                let hash = STANDARD.decode(asked["hashes"][0].as_str().unwrap_or_default()).unwrap_or_default();
+                let mut hash = STANDARD.decode(asked["hashes"][0].as_str().unwrap_or_default()).unwrap_or_default();
+                if kept.lock().unwrap().forge {
+                    hash = Sha256::digest(b"another document").to_vec();
+                }
                 let sig: p256::ecdsa::Signature = key.sign_prehash(&hash).unwrap();
                 kept.lock().unwrap().signed += 1;
                 json!({"signatures": [STANDARD.encode(sig.to_der().as_bytes())]})
@@ -2827,7 +2832,34 @@ async fn qualified() {
     assert_eq!(second["phase"], json!(2));
     let url = second["redirect"].as_str().unwrap().to_string();
     assert_eq!(param(&url, "credentialID"), "cred-1");
-    let state2 = param(&url, "state");
+    // A deterministic race: the return queues on the request's lock, held here until it is seen blocked, and meanwhile the
+    // prepared revision is replaced (as a second start would). Under the lock the return finds another revision: nothing is applied.
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    let replace = format!("update {signers} set pending_digest = 'replaced' where tenant_id = $1 and parent_id = $2 and pending_file is not null");
+    let mut hold = t.k.db.tenant_tx(acme.id).await.unwrap();
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("select 1 from e_sign_request where tenant_id = $1 and id = $2 for update").bind(acme.id).bind(id).execute(&mut *hold).await.unwrap();
+    let swap = async {
+        let mut blocked = 0i64;
+        for _ in 0..1200 {
+            blocked = sqlx::query_scalar("select count(*) from pg_stat_activity where $1 = any(pg_blocking_pids(pid))")
+                .bind(pid)
+                .fetch_one(&t.k.db.pool)
+                .await
+                .unwrap();
+            if blocked >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(blocked, 1, "the return waits on the request's lock");
+        sqlx::query(sqlx::AssertSqlSafe(replace)).bind(acme.id).bind(id).execute(&mut *hold).await.unwrap();
+        hold.commit().await.unwrap();
+    };
+    let (raced, ()) = tokio::join!(back(&param(&url, "state")), swap);
+    assert!(raced.ends_with("provider=expired"), "a replaced revision is not signed: {raced}");
+    assert_ne!(signer_row(&t.get(&asha, "SignRequest", id).await, "Ana")["status"], json!("Signed"));
+    let state2 = param(step(&ana).await["redirect"].as_str().unwrap(), "state");
     assert!(back(&state2).await.ends_with("provider=done"));
     let r = t.get(&asha, "SignRequest", id).await;
     assert_eq!((signer_row(&r, "Ana")["status"].clone(), r["status"].clone()), (json!("Signed"), json!("In Progress")));
@@ -2841,7 +2873,6 @@ async fn qualified() {
     let ben = link("Ben");
     back(&param(step(&ben).await["redirect"].as_str().unwrap(), "state")).await;
     let stale = param(step(&ben).await["redirect"].as_str().unwrap(), "state");
-    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
     t.sql(
         &acme,
         &format!("update {signers} set pending_until = now() - interval '1 minute' where tenant_id = $1 and parent_id = $2 and pending_file is not null"),
@@ -2879,6 +2910,121 @@ async fn qualified() {
     let (status, _) = t.sign(&acme, &ivy, None, json!({"consent": true, "signature": {"text": "Ivy"}})).await.unwrap();
     assert_eq!(status, 200);
     assert_eq!(t.get(&asha, "SignRequest", plain).await["status"], json!("Completed"));
+}
+
+/// The stand-in trust service and identity provider, saved as the workspace's connections `qtsp` and `idp`.
+async fn providers(t: &T, acme: &Tenant) -> Arc<Mutex<Seen>> {
+    use p256::pkcs8::DecodePrivateKey;
+    use x509_cert::der::{DecodePem, Encode};
+    let (key_pem, cert_pem) = ferrum_app_sign::made_seal(false);
+    let key = p256::ecdsa::SigningKey::from_pkcs8_pem(&key_pem).unwrap();
+    let cert_der = x509_cert::Certificate::from_pem(cert_pem.as_bytes()).unwrap().to_der().unwrap();
+    let (base, seen) = stand_in(key, cert_der).await;
+    t.k.save_connection_def(&acme.admin, None, &provider_connection("qtsp", &base, "signing")).await.expect("the trust service");
+    t.k.save_connection_def(&acme.admin, None, &provider_connection("idp", &base, "identity")).await.expect("the identity provider");
+    seen
+}
+
+/// One round with the signer's provider: the step starts, the provider sends the browser back with a code; where it lands.
+async fn provider_round(t: &T, acme: &Tenant, token: &str) -> String {
+    let (_, step) = t.json(acme, "POST", &format!("/signing/{token}/provider/start"), None, Some(json!({}))).await.unwrap();
+    let state = param(step["redirect"].as_str().unwrap(), "state");
+    let r = t.site(acme, "GET", &format!("/provider/return?state={state}&code=c-1"), None, vec![]).await.unwrap();
+    assert_eq!(r.status, 302);
+    r.headers.iter().find(|(k, _)| k == "location").unwrap().1.clone()
+}
+
+/// The details of a request's events of one kind, joined.
+async fn event_details(t: &T, acme: &Tenant, request: Uuid, event: &str) -> String {
+    let mut tx = t.k.db.tenant_tx(acme.id).await.unwrap();
+    let v: Vec<Option<String>> = sqlx::query_scalar("select details from e_sign_event where tenant_id = $1 and request = $2 and event = $3 order by seq")
+        .bind(acme.id)
+        .bind(request)
+        .bind(event)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    v.into_iter().flatten().collect::<Vec<_>>().join(" | ")
+}
+
+#[test]
+fn a_provider_signature_that_does_not_verify_is_refused() {
+    run(forged_signature());
+}
+
+/// S11-G6: a signature the service returns that does not verify with the signer's certificate is refused before anything is
+/// applied, on the trail; started again with a good one, the signer signs.
+async fn forged_signature() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let seen = providers(&t, &acme).await;
+    let d = json!({"title": "Forged", "document": t.upload(&asha, "f.pdf", &contract_pdf("Forged")).await, "signature_level": "Qualified",
+        "signing_provider": "qtsp", "signers": [{"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
+        "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
+    seen.lock().unwrap().forge = true;
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=refused"), "a signature that does not verify is refused");
+    assert_ne!(signer_row(&t.get(&asha, "SignRequest", id).await, "Ana")["status"], json!("Signed"), "nothing is applied");
+    let why = event_details(&t, &acme, id, "Provider Refused").await;
+    assert!(why.contains("does not verify with your certificate"), "refused by the check with the certificate: {why}");
+    seen.lock().unwrap().forge = false;
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "started again, it signs");
+    assert_eq!(signer_row(&t.get(&asha, "SignRequest", id).await, "Ana")["status"], json!("Signed"));
+}
+
+#[test]
+fn a_provider_return_needs_the_workspaces_state_and_refusals_lock_the_step() {
+    run(provider_returns());
+}
+
+/// S11-G6: a return from a provider is taken only with a state the workspace made for that signer (one changed bit finds
+/// nothing); the provider's refusals count towards the signer's lockout as wrong codes do, and a locked signer cannot start
+/// the step.
+async fn provider_returns() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    providers(&t, &acme).await;
+    let d = json!({"title": "Returns", "document": t.upload(&asha, "r.pdf", &contract_pdf("Returns")).await, "verify_identity": "Provider",
+        "identity_provider": "idp", "signers": [{"role": "Iris", "name": "Iris", "email": "iris@client.test"}],
+        "fields": [field("Iris", "Signature", "I", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let iris = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    let start = || {
+        let (t, acme, path) = (&t, &acme, format!("/signing/{iris}/provider/start"));
+        async move { t.json(acme, "POST", &path, None, Some(json!({}))).await }
+    };
+    let return_to = |query: String| {
+        let (t, acme) = (&t, &acme);
+        async move { t.site(acme, "GET", &format!("/provider/return?{query}"), None, vec![]).await }
+    };
+
+    // A state one bit off is not the workspace's: nothing is found and nobody is confirmed.
+    let state = param(start().await.unwrap().1["redirect"].as_str().unwrap(), "state");
+    let mut forged = URL_SAFE_NO_PAD.decode(&state).unwrap();
+    *forged.last_mut().unwrap() ^= 1;
+    refused(return_to(format!("state={}&code=c-1", URL_SAFE_NO_PAD.encode(&forged))).await.map(|r| r.status), "not found");
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 0, "a forged state confirms nobody");
+
+    // Five refusals (signing::MAX_ATTEMPTS) lock the step for a while; the lockout over, the signer is confirmed.
+    for _ in 0..5 {
+        let state = param(start().await.unwrap().1["redirect"].as_str().unwrap(), "state");
+        let r = return_to(format!("state={state}&error=access_denied")).await.unwrap();
+        assert!(r.headers.iter().any(|(k, v)| k == "location" && v.ends_with("provider=refused")));
+    }
+    assert_eq!(t.count(&acme, id, "Provider Refused").await, 5);
+    let m = refused(start().await, "too many");
+    assert!(m.contains("too many failed attempts"), "a locked signer cannot start the step: {m}");
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    t.sql(&acme, &format!("update {signers} set failed_attempts = 0, locked_until = null where tenant_id = $1 and parent_id = $2"), id).await.unwrap();
+    assert!(provider_round(&t, &acme, &iris).await.ends_with("provider=done"));
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 1);
 }
 
 #[test]
