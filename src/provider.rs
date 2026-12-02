@@ -241,7 +241,7 @@ fn der_signature(algorithm: &str, sig: Vec<u8>) -> Vec<u8> {
 /// The signer, still able to act: the request open, the signer at their turn and not done.
 fn at_turn(request: &Doc, signer: Uuid) -> Result<Doc> {
     let sg = rows(request, "signers").into_iter().find(|r| id(r, "id") == Some(signer)).ok_or_else(|| Error::NotFound("signing link".into()))?;
-    let open = matches!(s(request, "status"), Some("Sent" | "In Progress")) && !time(request, "expires_at").is_some_and(|t| t <= now());
+    let open = matches!(s(request, "status"), Some("Sent" | "In Progress")) && time(request, "expires_at").is_none_or(|t| t > now());
     if !open || matches!(s(&sg, "status"), Some("Signed" | "Declined" | "Not Needed" | "Waiting")) {
         return Err(Error::Conflict("the request changed meanwhile: open your link again".into()));
     }
