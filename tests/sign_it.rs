@@ -2816,7 +2816,7 @@ async fn qualified() {
     assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())), param(&url, "code_challenge"), "PKCE: the verifier matches the challenge");
     let r = t.get(&asha, "SignRequest", id).await;
     let ana_row = signer_row(&r, "Ana");
-    assert!(ana_row["certificate_subject"].as_str().unwrap().contains("Made Sign seal"), "{ana_row}");
+    assert!(ana_row["certificate_subject"].as_str().unwrap().contains("Made Sign seal"), "{ana_row:?}");
     assert_eq!((ana_row["provider_reference"].clone(), ana_row["assurance"].clone()), (json!("cred-1"), json!("qualified")));
     assert_eq!(t.count(&acme, id, "Identity Verified").await, 1);
     assert!(back(&state).await.ends_with("provider=done"), "a repeated phase 1 changes nothing");

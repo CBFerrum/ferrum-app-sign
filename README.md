@@ -296,9 +296,9 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 | Send a PDF for signature to several signers | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Sequential and parallel routing | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Signature, initials, date, name, text and checkbox fields | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Dropdown, radio, number and attachment fields | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Dropdown, radio, number and attachment fields | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Reusable templates with roles | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Bulk send to a list | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡 |
+| Bulk send to a list | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | Signers need no account, sign on a phone | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Draw or type a signature | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Copy-only recipients | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -315,11 +315,11 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 | Reminders and expiry | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Void and correct a signer's email | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Word and Office files as the source | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Several documents in one request | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡 |
+| Several documents in one request | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | In-person signing | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Payments collected at signing | ❌ | ✅ | ✅ | ❌ | 🟡 | ❌ |
-| Branding and editable email wording | 🟡 ² | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Webhooks and embedded signing | 🟡 ³ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Branding and editable email wording | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Webhooks and embedded signing | ✅ ³ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Sign from any business record, result returned to it | ✅ | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 |
 | Reports on status, turnaround and pending signers | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | Native mobile apps | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ |
@@ -329,8 +329,8 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 | No per-envelope or per-seat fee | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
 
 ¹ The option is built; it needs the platform's text-message channel, which depends on a provider you set up.
-² Only the sender name is a setting today. The invitation, reminder and consent wording are fixed English text.
-³ Sign records and their events are in the REST and MCP APIs and in the outbox, so webhooks and automations work. Signing itself is only by link.
+² The invitation, reminder, withdrawal and signed-copy mails are message templates the workspace edits; the brand and the consent sentence are Sign Settings.
+³ Sign records and their events are in the REST and MCP APIs and in the outbox, so webhooks and automations work. The signing page may be framed on the sites a Sign Manager allows (Allow Embedding), and it tells the framing site when the signer is done.
 ⁴ Typed text in other scripts shows as `?` in the sealed PDF. Drawn signatures show in any script.
 
 ### 🏆 Where Sign stands out
@@ -345,9 +345,9 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 
 - 📜 Advanced and qualified signatures, and Aadhaar eSign, through trust providers.
 - 🪪 ID document checks and a shipped text-message provider.
-- 📎 Word and Office files as the source, several documents in one request, bulk send and more field types.
-- 🧑‍🤝‍🧑 Payments at signing and embedded signing in other sites.
-- 🎨 Branding and editable wording per workspace and template.
+- 📎 Word and Office files as the source.
+- 🧑‍🤝‍🧑 Payments at signing.
+- 🎨 Wording per template (it is per workspace today).
 - 📱 Native mobile apps.
 
 > [!NOTE]
@@ -379,15 +379,12 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 ### 🔜 Next up
 
 **Signature strength**
-- [ ] A real PDF digital signature (PAdES) with timestamps, so Acrobat shows it as valid.
 - [ ] Advanced and qualified signatures through a trust service provider, and Aadhaar eSign through a provider.
 - [ ] An ID document and selfie check through a provider.
 
 **Preparing documents**
 - [ ] Word and Office files as the source, and documents made from a record's fields.
-- [ ] More field types (dropdown, radio, number, attachment) and field rules (preset values, validation, conditions).
-- [ ] Bulk send from a list.
-- [ ] Several documents in one request.
+- [ ] Field rules (preset values, validation, conditions).
 
 **Evidence and legal**
 - [ ] The signer's address and device on the certificate when a setting allows storing them.
@@ -397,8 +394,8 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 ### 🔭 Later
 
 - [ ] Print-sign-upload.
-- [ ] Embedded signing in other sites and signed webhooks per event.
-- [ ] Branding: logo, colours, and editable invitation, reminder and consent wording per template and language.
+- [ ] Signed webhooks per event.
+- [ ] Wording per template.
 - [ ] Payments collected at signing through the Commerce payment connector.
 - [ ] Reminders by text and a warning to the sender before a request expires.
 - [ ] More reports: signer turnaround, expiring soon, template use.
