@@ -960,7 +960,7 @@ pub async fn attach(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, field
             // Under the request's lock, again: another upload may have used the last place.
             let f = o.my_fields().into_iter().find(|f| id(f, "id") == Some(fid)).filter(|f| s(f, "field_type") == Some("Attachment")).ok_or_else(not_found)?;
             let uploads = upload_count(&o.signer, fid);
-            if uploads >= MAX_UPLOADS || code_pending(&o) {
+            if uploads >= MAX_UPLOADS {
                 tx.rollback().await?;
                 return Err(Error::invalid("you have uploaded a file here too many times"));
             }
