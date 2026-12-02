@@ -544,7 +544,8 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
         &provider.name,
         "sign_hash",
         json!({"access_token": access, "credential": s(&signer, "provider_reference"), "hash": STANDARD.encode(asked), "algo": algorithm}),
-        Some(format!("sign:{rid}:{sid}:{digest}")),
+        // One call per prepared revision: a new start prepares a new file, so a refused answer is never replayed to it.
+        Some(format!("sign:{rid}:{sid}:{pending}")),
         std::slice::from_ref(&access),
     )
     .await?;

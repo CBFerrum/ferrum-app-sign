@@ -611,7 +611,12 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
         }
         if code_pending(&o) {
             tx.rollback().await?;
-            return Err(Error::Forbidden("confirm who you are before signing".into()));
+            let why = if request::code_channel(&o.request, &o.signer).is_some() {
+                "confirm the code we sent you before signing"
+            } else {
+                "confirm who you are before signing"
+            };
+            return Err(Error::Forbidden(why.into()));
         }
         let plan = prepare(&o, &body, &sys.today().to_string())?;
         let (status, all_signed) = apply_signature(k, &sys, &mut tx, &o, plan, c, &submission).await?;
