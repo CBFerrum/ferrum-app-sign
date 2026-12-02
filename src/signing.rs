@@ -564,7 +564,7 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
             tx.commit().await?;
             return Err(e);
         }
-        if request::code_channel(&o.request, &o.signer).is_some() && o.signer.get("identity_verified_at").is_none_or(Value::is_null) {
+        if code_pending(&o) {
             tx.rollback().await?;
             return Err(Error::Forbidden("confirm the code we sent you before signing".into()));
         }
@@ -926,6 +926,10 @@ pub async fn attach(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, field
     // First the link, the field and the count, with nothing stored yet: an outsider with no valid link stores nothing.
     let kinds = with_link(k, tenant, token_str, c, |o, tx, _sys| async move {
         tx.commit().await?;
+        // An upload is part of signing: with a code asked, only once it is confirmed (a forwarded link stores nothing).
+        if code_pending(&o) {
+            return Err(Error::Forbidden("confirm the code we sent you before uploading".into()));
+        }
         let f = o.my_fields().into_iter().find(|f| id(f, "id") == Some(fid)).filter(|f| s(f, "field_type") == Some("Attachment")).ok_or_else(not_found)?;
         if upload_count(&o.signer, fid) >= MAX_UPLOADS {
             return Err(Error::invalid("you have uploaded a file here too many times"));
@@ -956,7 +960,7 @@ pub async fn attach(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, field
             // Under the request's lock, again: another upload may have used the last place.
             let f = o.my_fields().into_iter().find(|f| id(f, "id") == Some(fid)).filter(|f| s(f, "field_type") == Some("Attachment")).ok_or_else(not_found)?;
             let uploads = upload_count(&o.signer, fid);
-            if uploads >= MAX_UPLOADS {
+            if uploads >= MAX_UPLOADS || code_pending(&o) {
                 tx.rollback().await?;
                 return Err(Error::invalid("you have uploaded a file here too many times"));
             }
@@ -996,6 +1000,11 @@ pub async fn attach(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, field
             Err(e)
         }
     }
+}
+
+/// The request asks this signer for a one-time code they have not confirmed yet: they may look, not act.
+fn code_pending(o: &Opened) -> bool {
+    request::code_channel(&o.request, &o.signer).is_some() && o.signer.get("identity_verified_at").is_none_or(Value::is_null)
 }
 
 fn upload_count(signer: &Doc, field: Uuid) -> i64 {
