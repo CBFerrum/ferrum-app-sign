@@ -2867,7 +2867,8 @@ async fn qualified() {
     // A replayed return does nothing: no second signature is asked or recorded.
     let asked = seen.lock().unwrap().signed;
     assert!(back(&state2).await.ends_with("provider=expired"));
-    assert_eq!((seen.lock().unwrap().signed, t.count(&acme, id, "Signed").await), (asked, 1));
+    let signed_now = seen.lock().unwrap().signed;
+    assert_eq!((signed_now, t.count(&acme, id, "Signed").await), (asked, 1));
 
     // Ben: a prepared revision left too long is refused, and upkeep forgets it; started again, it completes the request.
     let ben = link("Ben");
