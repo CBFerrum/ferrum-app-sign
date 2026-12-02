@@ -2,6 +2,7 @@
   label: Sign Settings
   kind: settings
   module: sign
+  agent: {money: false, decides: [seal, timestamp_connection, consent_text, public_url], sends: false}
   fields:
     - {name: sender_name, type: data, max_length: 100, description: "Name signers see as the sender in emails and on the signing page (default: the workspace name)"}
     - {name: public_url, type: url, label: Public URL, description: "Address this server is reached at from the internet (e.g. https://erp.example.com), for signing links in emails; empty = where the platform sends people outside the workspace"}
@@ -25,6 +26,7 @@
         effect: transactional_action
         returns: {type: object, properties: {rotated: {type: boolean}}}
         completion: "A new signing key is stored; every link sent before it stops working"
+        agent: {money: false, destructive: true, decides: true}
     - name: set_seal
       label: Set Seal
       permission: write
@@ -36,6 +38,7 @@
         effect: transactional_action
         returns: {type: object, properties: {sealed_by: {type: string}}}
         completion: "The key and certificate are stored (the key in the vault); every document sealed from now on carries a seal by them"
+        agent: {money: false, destructive: false, decides: true}
     - name: allow_embedding
       label: Allow Embedding
       permission: write
@@ -45,6 +48,7 @@
         effect: transactional_action
         returns: {type: object, properties: {page: {type: string, const: "sign/s"}}}
         completion: "The signing page may be shown in a frame on exactly these sites (the workspace's Embedding for sign/s holds them)"
+        agent: {money: false, destructive: false, decides: true}
 
 - name: SignTemplateRole
   label: Sign Template Role
@@ -96,6 +100,7 @@
   title_field: template_name
   search_fields: [document_name]
   description: "A reusable PDF with signer roles and field placements. Create Request makes a draft Sign Request from it."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: template_name, type: data, required: true, unique: true, max_length: 140, in_list: true}
     - {name: title, type: data, max_length: 200, description: "Title of requests made from this template (default: the template name)"}
@@ -127,6 +132,7 @@
         returns: {type: object, properties: {entity: {type: string, const: SignRequest}, id: {type: string, format: uuid, x-ferrum-link: SignRequest},
                   number: {type: [string, "null"]}}}
         completion: "A draft Sign Request copied from the template exists, the template's PDF, roles and fields its own; the presser may read what it is about"
+        agent: {money: false, destructive: false, decides: false}
   form:
     - {label: Template, fields: [template_name, title, signing_mode, expiry_days, disabled, message]}
     - {label: Document, fields: [document, document_name, page_count, document_sha256]}
@@ -183,6 +189,7 @@
   numbering: {template: "SIGN-{YYYY}-{seq:5}"}
   search_fields: [document_name, reference_id]
   description: "A PDF sent to one or more signers, in order or in parallel. Each signer gets a secure link; when the last one signs, the values are stamped onto the PDF, an audit certificate page is appended and the sealed PDF is kept with its SHA-256."
+  agent: {money: false, decides: [verify_identity, allow_reassign], sends: false, external: [create, update]}
   fields:
     - {name: title, type: data, required: true, max_length: 200, in_list: true}
     - {name: status, type: select, options: [Draft, Sent, In Progress, Completed, Declined, Expired, Voided], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
@@ -229,6 +236,7 @@
                   signers: {type: array, items: {type: object, properties: {role: {type: string}, name: {type: string}, email: {type: string},
                   emailed: {type: boolean}, url: {type: string}}}}}}
         completion: "The request is Sent; each signer whose turn it is has their link mailed, or returned here when no mail can go out"
+        agent: {money: false, destructive: false, decides: false}
     - name: remind
       label: Send Reminder
       permission: write
@@ -237,6 +245,7 @@
         effect: transactional_action
         returns: {type: object, properties: {reminded: {type: array, items: {type: object}}}}
         completion: "A reminder is queued for every signer whose turn it is and who has not signed"
+        agent: {money: false, destructive: false, decides: false}
     - name: resend
       label: Resend Links
       permission: write
@@ -247,6 +256,7 @@
         effect: transactional_action
         returns: {type: object, properties: {resent: {type: array, items: {type: object}}}}
         completion: "The signing link is queued again for that signer, or for everyone whose turn it is"
+        agent: {money: false, destructive: false, decides: false}
     - name: void
       label: Void
       permission: write
@@ -258,6 +268,7 @@
         effect: transactional_action
         returns: {type: object, properties: {status: {type: string, const: Voided}}}
         completion: "Every signing link is refused, sign.request_voided is on the outbox with the reason, and signers who had the link are told"
+        agent: {money: false, destructive: true, decides: false}
     - name: signing_link
       label: Signing Link
       permission: write
@@ -273,6 +284,7 @@
         retention_days: 1
         returns: {type: object, properties: {url: {type: string}, expires_at: {type: string}}}
         completion: "The URL opens that signer's signing page until expires_at or until they act; Link Issued is in the trail. In Person: only a person at the screen hosts, and is named on the signer and the certificate"
+        agent: {money: false, destructive: false, decides: true}
     - name: verify
       label: Verify Integrity
       permission: read
@@ -300,6 +312,7 @@
   title_field: event
   owner_fields: [sender]
   description: "The append-only audit trail of sign requests: each event is chained to the previous one by SHA-256, and Verify Integrity recomputes the chain."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: request, type: link, to: SignRequest, required: true, on_delete: cascade, in_list: true, in_filter: true}
     - {name: seq, type: int, label: No., required: true, in_list: true}
@@ -340,6 +353,7 @@
   title_field: title
   owner_fields: [sender_email]
   description: "One template sent to many recipients, one request each, a few per minute"
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: title, type: data, required: true, max_length: 200, in_list: true, description: "Title of every request it makes"}
     - {name: template, type: link, to: SignTemplate, required: true, in_list: true}
@@ -359,6 +373,7 @@
         effect: transactional_action
         returns: {type: object, properties: {status: {type: string, const: Sending}, rows: {type: integer}}}
         completion: "Sending has started: each recipient gets their own request within minutes, a few every minute"
+        agent: {money: false, destructive: false, decides: true}
     - name: stop
       label: Stop
       permission: write
@@ -368,4 +383,5 @@
         effect: transactional_action
         returns: {type: object, properties: {status: {type: string, const: Cancelled}}}
         completion: "No further requests are made; those already sent stay, and the people of the rows not yet sent are forgotten"
+        agent: {money: false, destructive: true, decides: false}
   indexes: [[status]]
