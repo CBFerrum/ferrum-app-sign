@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2
+
+The app now says what an agent's calls are (AG-4). Setting or rotating the seal key, allowing embedding, creating a signing link and starting a bulk send stay a person's decision; voiding a request, rotating the key and stopping a bulk send are destructive; creating or changing a signature request is marked as leaving the installation (the signers are mailed). Package 0.3.6. No code or database change.
+
 ## 0.6.1
 
 Needs the same platform as 0.6.0. Package `sign` 0.3.5 (Set Seal's key parameter is declared secret). A security fix release
