@@ -2560,9 +2560,11 @@ async fn digital_seal() {
     let (key384, cert384) = ferrum_app_sign::made_seal(true);
     let done = set(json!({"seal_key": key384, "seal_certificate": cert384})).await.unwrap();
     assert!(done["sealed_by"].as_str().unwrap().contains("Sign seal"), "{done}");
-    let logged: i64 = t.scalar(&acme, "select count(*) from audit_event where tenant_id = $1 and record_id = $2 and action = 'action:set_seal'", settings).await;
+    let logged: i64 =
+        t.scalar(&acme, "select count(*) from audit_event where tenant_id = $1 and record_id = $2 and action = 'action:set_seal'", settings).await;
     assert_eq!(logged, 1, "Set Seal is in the audit log");
-    let leaked: i64 = t.scalar(&acme, "select count(*) from audit_event where tenant_id = $1 and $2::uuid is not null and diff::text like '%PRIVATE KEY%'", settings).await;
+    let leaked: i64 =
+        t.scalar(&acme, "select count(*) from audit_event where tenant_id = $1 and $2::uuid is not null and diff::text like '%PRIVATE KEY%'", settings).await;
     assert_eq!(leaked, 0, "no private key in any audit entry");
     let now = ferrum_app_sign::workspace_seal(&t.k, acme.id).await.unwrap().unwrap();
     assert_ne!(now, a, "the next seal is by the key set");

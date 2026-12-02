@@ -298,7 +298,8 @@ mod tests {
         assert!(check(&pem, &early).unwrap_err().contains("not valid yet"));
         let ca_only = resigned(&key, cert.clone(), |t| {
             let usage = KeyUsage(KeyUsages::KeyCertSign.into()).to_der().unwrap();
-            t.extensions = Some(vec![Extension { extn_id: ObjectIdentifier::new_unwrap("2.5.29.15"), critical: true, extn_value: OctetString::new(usage).unwrap() }]);
+            t.extensions =
+                Some(vec![Extension { extn_id: ObjectIdentifier::new_unwrap("2.5.29.15"), critical: true, extn_value: OctetString::new(usage).unwrap() }]);
         });
         assert!(check(&pem, &ca_only).unwrap_err().contains("not issued for signing"));
         assert!(check(&pem, &resigned(&key, cert, |t| t.extensions = None)).is_ok(), "no key usage at all is not a refusal");
