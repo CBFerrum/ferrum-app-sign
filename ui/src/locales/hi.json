@@ -468,5 +468,13 @@
   "Recipients": "प्राप्तकर्ता",
   "One line each: {columns}. Paste rows from a spreadsheet.": "हर एक की एक पंक्ति: {columns}। स्प्रेडशीट की पंक्तियाँ चिपकाएँ।",
   "Make the bulk send": "सामूहिक भेजना बनाएँ",
-  "Nothing is sent until you start it.": "जब तक आप शुरू नहीं करते, कुछ नहीं भेजा जाता।"
+  "Nothing is sent until you start it.": "जब तक आप शुरू नहीं करते, कुछ नहीं भेजा जाता।",
+  "Confirm who you are with {name}": "{name} के साथ अपनी पहचान पुष्टि करें",
+  "Approve your signature with {name}": "{name} के साथ अपने हस्ताक्षर स्वीकृत करें",
+  "First confirm who you are with {name}: you go there and come back here.": "पहले {name} के साथ अपनी पहचान पुष्टि करें: आप वहाँ जाते हैं और यहाँ लौट आते हैं।",
+  "{name} makes your signature digitally, with your own certificate: you approve it there and come back here.": "{name} आपके अपने प्रमाणपत्र से आपके हस्ताक्षर डिजिटल रूप से बनाता है: आप उन्हें वहाँ स्वीकृत करते हैं और यहाँ लौट आते हैं।",
+  "It was not confirmed. You can try again.": "इसकी पुष्टि नहीं हुई। आप फिर से कोशिश कर सकते हैं।",
+  "It could not be reached. Try again in a moment.": "उस तक पहुँचा नहीं जा सका। थोड़ी देर में फिर कोशिश करें।",
+  "That took too long, or the document changed meanwhile. Start again.": "इसमें बहुत देर लगी, या इस बीच दस्तावेज़ बदल गया। फिर से शुरू करें।",
+  "A digital signature made with your own certificate through {name}.": "{name} के माध्यम से आपके अपने प्रमाणपत्र से बना डिजिटल हस्ताक्षर।"
 }

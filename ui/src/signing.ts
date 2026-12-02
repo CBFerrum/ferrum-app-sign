@@ -56,6 +56,8 @@ export interface SigningView {
   needs: { signature: boolean; initials: boolean };
   /** The workspace's own sentence, or null: the page words Sign's own. */
   consent: string | null;
+  /** A step with a provider: who the signer is (next 1), then, for a digital signature, the signature itself (next 2). */
+  provider?: { name?: string | null; digital: boolean; level?: string | null; next: number } | null;
   /** The brand the signing page carries (`Kernel::public_brand`), when the workspace chose one. */
   brand?: { name?: string | null; logo?: string | null } | null;
 }
