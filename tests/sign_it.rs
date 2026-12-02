@@ -2432,7 +2432,8 @@ async fn bulk() {
     assert!(b["recipients"].as_array().unwrap().iter().all(|r| r["signers"].is_null() && r["status"] == json!("Waiting")));
 
     // A deterministic race: two upkeeps both read the row as waiting, then queue on the bulk send's lock, held here until both
-    // are seen blocked. The first makes the request; the second finds the row made and makes none.
+    // are seen blocked (the second queues behind the first, so it counts when what blocks it is blocked here). The first
+    // makes the request; the second finds the row made and makes none.
     let raced = bulk_of(&asha, vec![person(13)]).await;
     start(&asha, raced).await.unwrap();
     let mut hold = t.k.db.tenant_tx(acme.id).await.unwrap();
@@ -2445,8 +2446,14 @@ async fn bulk() {
     let (a, b) = (upkeep(), upkeep());
     let mut blocked = 0i64;
     for _ in 0..1200 {
-        blocked =
-            sqlx::query_scalar("select count(*) from pg_stat_activity where $1 = any(pg_blocking_pids(pid))").bind(pid).fetch_one(&t.k.db.pool).await.unwrap();
+        blocked = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity a where $1 = any(pg_blocking_pids(a.pid)) \
+             or exists (select 1 from unnest(pg_blocking_pids(a.pid)) b where $1 = any(pg_blocking_pids(b)))",
+        )
+        .bind(pid)
+        .fetch_one(&t.k.db.pool)
+        .await
+        .unwrap();
         if blocked >= 2 {
             break;
         }
@@ -2871,7 +2878,8 @@ async fn qualified() {
     assert_eq!((signed_now, t.count(&acme, id, "Signed").await), (asked, 1));
 
     // Ben: a prepared revision left too long is refused, and upkeep forgets it; started again, it completes the request.
-    let ben = link("Ben");
+    // Ben's turn now: his link, given to the sender again (no mail goes out here).
+    let ben = token_of(t.action(&asha, id, "resend", json!({"signer": "Ben"})).await["resent"][0]["url"].as_str().unwrap());
     back(&param(step(&ben).await["redirect"].as_str().unwrap(), "state")).await;
     let stale = param(step(&ben).await["redirect"].as_str().unwrap(), "state");
     t.sql(
