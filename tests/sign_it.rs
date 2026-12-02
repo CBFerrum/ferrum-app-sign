@@ -1921,6 +1921,7 @@ async fn legacy_unsealed() {
     assert!(ferrum_app_sign::maintenance(&t.k, acme.id).await.is_err());
     assert_eq!((t.count(&acme, stuck, "Seal Failed").await, told(t.notifications(&acme, &asha).await)), (1, 1), "told once, not every minute");
     assert!(!t.seal_constraint_checked(&acme).await, "not validated while an unsealed Completed request is left");
+    assert_eq!(ferrum_app_sign::seal_check(&t.k, acme.id).await.expect("the check waits, without an error"), 0);
 
     // Mended: sealed, and only now is the constraint checked, by upkeep, safe to repeat.
     t.store.restore(original, before);
@@ -2429,6 +2430,33 @@ async fn bulk() {
     let b = t.get(&asha, "SignBulkSend", stopped).await;
     assert_eq!((b["status"].clone(), made(stopped).await), (json!("Cancelled"), 0));
     assert!(b["recipients"].as_array().unwrap().iter().all(|r| r["signers"].is_null() && r["status"] == json!("Waiting")));
+
+    // A deterministic race: two upkeeps both read the row as waiting, then queue on the bulk send's lock, held here until both
+    // are seen blocked. The first makes the request; the second finds the row made and makes none.
+    let raced = bulk_of(&asha, vec![person(13)]).await;
+    start(&asha, raced).await.unwrap();
+    let mut hold = t.k.db.tenant_tx(acme.id).await.unwrap();
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    sqlx::query("select 1 from e_sign_bulk_send where tenant_id = $1 and id = $2 for update").bind(acme.id).bind(raced).execute(&mut *hold).await.unwrap();
+    let upkeep = || {
+        let (k, tenant) = (t.k.clone(), acme.id);
+        tokio::spawn(async move { ferrum_app_sign::maintenance(&k, tenant).await })
+    };
+    let (a, b) = (upkeep(), upkeep());
+    let mut blocked = 0i64;
+    for _ in 0..1200 {
+        blocked =
+            sqlx::query_scalar("select count(*) from pg_stat_activity where $1 = any(pg_blocking_pids(pid))").bind(pid).fetch_one(&t.k.db.pool).await.unwrap();
+        if blocked >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(blocked, 2, "both upkeeps wait on the bulk send's lock");
+    hold.commit().await.unwrap();
+    a.await.unwrap().expect("upkeep");
+    b.await.unwrap().expect("upkeep");
+    assert_eq!(made(raced).await, 1, "the row is made once");
 }
 
 #[test]

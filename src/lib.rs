@@ -100,6 +100,13 @@ pub async fn maintenance(k: &Kernel, tenant: Uuid) -> Result<()> {
     upkeep::run(k, tenant).await
 }
 
+/// Upkeep's step that validates `sign_completed_is_sealed` once no Completed request lacks its seal: 1 when it did, 0 when
+/// there was nothing to do or a request is still left. For tests (upkeep runs it with the other steps).
+#[doc(hidden)]
+pub async fn seal_check(k: &Kernel, tenant: Uuid) -> Result<usize> {
+    upkeep::check_seals(k, &Ctx::system(tenant, k.registry.schema(tenant).await?)).await
+}
+
 // ───────────────────────────── shared helpers ─────────────────────────────
 
 pub(crate) use ferrum_domain::util::{b, elevated, id, rows, s};
