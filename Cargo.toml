@@ -36,8 +36,9 @@ der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"] }
 x509-cert = { version = "0.2", default-features = false, features = ["std", "pem"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem", "std"] }
 p384 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem", "std"] }
-# A remote signing service's RSA signatures are VERIFIED (never made: Sign signs only with P-256/P-384; the `rsa` advisory
-# RUSTSEC-2023-0071 is about private-key operations). Already in the platform's lock.
+# A remote signing service's RSA signatures are VERIFIED, and that is all this crate is for (approved by the lead, 2 Dec):
+# never signing and never decrypting with a private key (the advisory RUSTSEC-2023-0071 is about private-key operations;
+# Sign's own keys are P-256/P-384). Already in the platform's lock.
 rsa = { version = "0.9", default-features = false, features = ["std"] }
 # PDF parsing and Argon2 run on the blocking pool.
 tokio = { version = "1.45", features = ["rt"] }
