@@ -38,9 +38,21 @@ Administrators can do everything. Signers need no account.
 | `reminder_every_days` | 3 (0–60) | signers whose turn it is are reminded after this many days without signing, then at the same interval; 0 = off |
 | `max_reminders` | 3 (0–20) | automatic reminders per signer at most |
 | `signing_key` | created on first use | secret (write-only, never shown): the HMAC key of signer links and the salt of IP hashes |
+| `seal` | `Workspace Key` | `Workspace Key`: every finished document carries the workspace's digital seal; `None`: no seal |
+| `seal_certificate` | made with the first seal | read-only PEM: the seal's certificate, then its chain. A self-signed P-256 certificate (ten years) is made at the first seal |
+| `seal_key` | made with the first seal | secret (vault, never shown): the seal's private key, PKCS#8 on P-256 or P-384 |
+| `timestamp_connection` | empty | the name of a time-stamping authority's connection (a copy of the `sign_timestamp` template): every seal then carries its RFC 3161 stamp. If the authority stays out of reach, the seal is made without a stamp a day after the last signature |
+| `bulk_per_day` | 2000 (1–100000) | requests bulk sends may make in any 24 hours |
+| `brand` | empty | the Brand signers see on the signing page |
+| `consent_text` | empty | what signers agree to, in the workspace's own words (empty: Sign's sentence in the signer's language); printed on the certificate |
 
-Action `POST /api/v1/SignSettings/{id}/actions/rotate_signing_key` → `{rotated: true}` replaces
-the key: **every outstanding link stops working**; run `resend` on open requests afterwards.
+Actions on Sign Settings (Sign Manager):
+
+| Action | Params | Result |
+|---|---|---|
+| `rotate_signing_key` | none | `{rotated: true}`. Replaces the link key: **every outstanding link stops working**. Run `resend` on open requests afterwards |
+| `set_seal` | `seal_key` (secret: PKCS#8 PEM on P-256 or P-384), `seal_certificate` (PEM: the key's certificate first, then its chain) | `{sealed_by}`. Refused: an RSA key, a key the certificate is not for, a certificate out of its dates or not issued for signing. The key goes to the vault and never into the audit log |
+| `allow_embedding` | `origins` (one site per line, at most ten) | `{page: "sign/s"}`. The signing page may then be framed only on those sites |
 
 ## Entities
 
@@ -62,6 +74,13 @@ the key: **every outstanding link stops working**; run `resend` on open requests
 | `seal_error` | read-only: why sealing last failed (it is retried) |
 | `signers` | table of **Signer** rows |
 | `fields` | table of **Sign Field** rows |
+| `more_documents` | documents 2 onwards (at most 19), each with its own sealed copy and hash |
+| `signature_level` | `Simple` (default), `Advanced` or `Qualified`. The last two: each signer signs digitally through the trust service, one after another (Sequential, one document, Signature, Name and Date Signed fields only, one Signature box per signer) |
+| `signing_provider` | Advanced and Qualified: the trust service's connection (a copy of `sign_remote_signing`) |
+| `identity_provider` | the connection that confirms who signers are, when their check is `Provider` (a copy of `sign_identity`) |
+| `working_document`, `working_sha256` | read-only, hidden: Advanced and Qualified, the document with every digital signature so far |
+| `certificate_document`, `certificate_sha256` | read-only: Advanced and Qualified, the certificate of completion, a PDF of its own sealed by the workspace (the signed document's pages never change) |
+| `bulk_send` | read-only: the bulk send that made the request |
 
 **Signer** (`SignRequestSigner`): `role` (required; unique in the request, case-insensitive),
 `name`, `email` (both required to send), `signing_order` (default 1: sequential requests go to
@@ -71,14 +90,20 @@ and read-only `status` (`Waiting` → `Sent` → `Viewed` → `Signed` | `Declin
 `viewed_at`, `signed_at`, `declined_at`, `decline_reason`, `ip_hash` (salted hash of the address
 they signed or declined from), `user_agent`, `signature_image` / `signature_text`,
 `initials_image` / `initials_text`, `reminders_sent`, `last_reminded_at`, `failed_attempts`,
-`locked_until`, `submission_hash`.
+`locked_until`, `submission_hash`. `verify_identity` (`As Request`, `None`, `Email Code`, `Text Code`, `Provider`), `delivery`
+(`Email`, `Link`, `In Person`), `attachments` (what they uploaded). With a provider: `assurance`, `provider_subject`,
+`provider_reference`, and for a digital signature `certificate_subject`, `certificate_issuer`, `certificate_serial`,
+`certificate_chain` (hidden), and while they approve it `pending_file`, `pending_digest`, `pending_until` (hidden).
 
 **Sign Field** (`SignField`, also used by templates): `role` (the signer who fills it),
 `field_type` — `Signature`, `Initials`, `Date Signed` (the signing date, workspace time), `Name`
-(the signer's name), `Text`, `Checkbox` — `label`, `page` (from 1), `x`, `y` (points — 1/72 inch —
+(the signer's name), `Text`, `Checkbox`, `Dropdown` and `Radio` (`options`; a Radio has `option_boxes`, one box per
+choice), `Number` (`min_value`, `max_value`, `decimals`), `Attachment` (`accept`: pdf, png, jpg) — `document_no` (1 to 20),
+`label`, `page` (from 1), `x`, `y` (points — 1/72 inch —
 from the **top-left corner of the page as displayed**), `width`, `height` (≥ 4 points), `required`
 (default true), and read-only `value` (what was filled: the text, `Yes`/`No`, the date, the name,
-`Drawn signature` or the typed signature). A field must name an existing role and lie inside its
+`Drawn signature` or the typed signature) and `value_image` (hidden: the signer's browser's drawing of a value the
+standard fonts cannot show, stamped instead of the text). A field must name an existing role and lie inside its
 page: saving refuses anything else.
 
 Drafts can be edited and deleted. Once sent a request cannot change, except **corrections**: the
@@ -98,7 +123,8 @@ them.
 Read-only for everyone: written only by the engine, refused on insert/update/delete through the
 API (also for administrators), and a database trigger refuses updates. Each event: `request`,
 `seq` (1, 2, 3… per request), `event` (`Sent`, `Viewed`, `Signed`, `Declined`, `Reminded`,
-`Resent`, `Corrected`, `Access Denied`, `Voided`, `Expired`, `Completed`), `occurred_at`, `role`,
+`Resent`, `Corrected`, `Access Denied`, `Voided`, `Expired`, `Completed`, `Code Sent`, `Identity Verified`, `Reassigned`,
+`Not Needed`, `Link Issued`, `Sealed`, `Seal Failed`, `Attachment Added`, `Provider Refused`), `occurred_at`, `role`,
 `signer_name`, `signer_email`, `actor` (the signer's email, a user's email, or `system`),
 `ip_hash`, `user_agent`, `details`, `sender`, `prev_hash` and `event_hash` =
 SHA-256(`prev_hash` + "\n" + JSON of `[request, seq, event, occurred_at, role, signer_name,
@@ -157,13 +183,18 @@ their link: the others get **403**.
 | `GET /signing/{token}/document` | — | the original PDF (`application/pdf`), served only while its SHA-256 still matches (otherwise 503) |
 | `POST /signing/{token}/sign` | `{consent: true, signature: {image: "data:image/png;base64,..."} \| {text}, initials?: {image} \| {text}, values?: {"<field id>": "text" \| true \| false}}` (≤ 1 MB) | `{status: "Signed", request_status, replayed}`; `request_status` is `Completed` when this signature sealed the document |
 | `POST /signing/{token}/decline` | `{reason}` (1–1000 characters) | `{status: "Declined", request_status: "Declined", replayed}`; the request ends for everyone and the sender is notified |
+| `POST /signing/{token}/attachments/{field}` | the file as the body (≤ 10 MB; `X-File-Name` names it) | `{field, name, size, file}`. Checked by its bytes against the field's kinds; at most three uploads per field; with a one-time code asked, only once it is confirmed |
+| `POST /signing/{token}/provider/start` | none | `{redirect, phase}`: the provider's address for the signer's next step (1: who they are; 2: approve the digital signature) |
+| `GET /provider/return?state=&code=` | none | where the provider sends the signer back; then a redirect to their page with `provider=done`, `refused`, `expired` or `later` |
 | `POST /verify` | the PDF as the body (≤ 25 MB) | `{valid: true, sha256, request: {number, title, completed_at, signers: [{name, role, signed_at}]}}` when it is exactly a document sealed here whose stored copy still matches, else `{valid: false, sha256, message}` |
 
 Signing rules: `consent` must be `true` (the signer agrees to sign electronically). A drawn
 signature or initials is a PNG data URL of 20×10 to 3000×1500 pixels and at most 300 KB that
 shows some ink (a blank canvas is refused); a typed one is 1–100 characters with a letter.
-Initials default to the initials of the typed signature or of the name. `values` may only name
-the signer's own `Text` and `Checkbox` fields; required text must be given and fit its box (at
+Initials default to the initials of the typed signature or of the name. A typed mark may come with the browser's drawing
+of it (`{text, image}`): the drawing is stamped only when the standard fonts cannot show the text; `images` (field id →
+PNG data URL) does the same for Name, Text and Dropdown values. `values` may only name the signer's own `Text`, `Checkbox`,
+`Dropdown`, `Radio`, `Number` and `Attachment` fields; required text must be given and fit its box (at
 4 points or more), required checkboxes must be `true`; text is at most 500 characters. Name and
 date fields fill themselves. Each error comes back as `validation_failed` with the field.
 
@@ -196,7 +227,20 @@ maintenance, the error kept in `seal_error` and the sender told once):
 
 Text uses the PDF standard fonts with WinAnsi encoding: Latin-1 and Windows-1252 characters show
 as typed, Latin Extended-A letters (Polish, Czech, Turkish, Hungarian, Romanian…) as their base
-letters, other scripts as `?`. Signatures drawn on the pad are images and show in any script.
+letters. Typed marks and values in other scripts are stamped as the signer's browser drew them (the text itself is kept);
+the certificate page still prints them as `?` (the exact text is in the trail and in the embedded `audit-trail.json`).
+
+**Digital seal.** Then, unless Sign Settings' `seal` is `None`, the workspace signs the whole file as a last revision:
+CAdES detached (`ETSI.CAdES.detached`, PAdES baseline: no signing-time attribute), certified with no later change allowed
+(DocMDP P=1), the audit trail attached as `audit-trail.json`, and an RFC 3161 time stamp of the signature when a
+time-stamping authority is set. `verify` and `POST /verify` recompute the digest and the signature from the file.
+
+**Advanced and Qualified.** Each signer, in turn, first confirms who they are with the trust service (it gives their
+certificate), then approves their signature there: Sign prepares their revision of the document (their Signature box
+showing their name and the date), the service signs its hash, Sign checks the signature with their certificate (ECDSA, or
+RSA PKCS#1 v1.5, verified only) and the revision becomes the working document. A late, repeated or stale return changes
+nothing. The last signature completes the request: the sealed document is the working document as it is, and the
+certificate of completion is a separate PDF that the workspace seals.
 
 ## Mail
 
