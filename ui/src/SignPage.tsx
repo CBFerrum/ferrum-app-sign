@@ -244,6 +244,7 @@ function drawText(text: string, typed: boolean): string | null {
   c.width = Math.min(2000, Math.max(20, Math.ceil(g.measureText(text).width) + 16));
   c.height = 72;
   g.font = font;
+  // ui-lint-allow raw-color: ink printed on the PDF (the server stamps typed marks in this blue), not a colour of the page
   g.fillStyle = typed ? "#14338c" : "#000000";
   g.textBaseline = "middle";
   g.fillText(text, 8, 36);
