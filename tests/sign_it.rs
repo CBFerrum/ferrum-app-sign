@@ -3880,3 +3880,22 @@ async fn send_while_converting() {
     let m = refused(t.k.run_action(&asha, "SignRequest", id, "send", json!({})).await, "invalid");
     assert!(m.contains("a document is still being made a PDF: try again in a minute"), "{m}");
 }
+
+#[test]
+fn the_address_brand_reaches_the_signing_page() {
+    run(address_brand());
+}
+
+/// S4-S1-lang: with no brand in Sign Settings, the fallback signing page wears the brand of the address it was reached at
+/// (the platform's `x-ferrum-brand`).
+async fn address_brand() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    t.k.insert(&acme.admin, "Brand", obj(json!({"brand_name": "Acme", "primary_color": "#112233"}))).await.unwrap();
+    let second = uid(&t.k.insert(&acme.admin, "Brand", obj(json!({"brand_name": "Acme Legal", "primary_color": "#aa3300"}))).await.unwrap());
+    let (_, token) = t.one_signer_request(&asha, "Branded", &contract_pdf("Branded")).await;
+    let page = t.site_with(&acme, "GET", &format!("/s/{token}"), &[("x-ferrum-brand", &second.to_string())], vec![]).await.expect("the page");
+    let html = String::from_utf8(page.body).unwrap();
+    assert!(html.contains(&format!("/_brand/acme/{second}.css")), "the address's brand: {html}");
+}

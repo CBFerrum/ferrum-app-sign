@@ -29,6 +29,21 @@ fn header<'a>(req: &'a SiteRequest, name: &str) -> Option<&'a str> {
     req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_str()).map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// The visitor's language as the platform says it (`x-ferrum-language`, set by the platform for site pages; a caller's
+/// own is dropped): a language tag of the form `ab`, `abc` or `ab-XYZ12`, else `en`; and its direction.
+fn language(tag: Option<&str>) -> (String, &'static str) {
+    let ok = |t: &str| {
+        let (primary, rest) = t.split_once('-').map_or((t, None), |(p, r)| (p, Some(r)));
+        (2..=3).contains(&primary.len())
+            && primary.chars().all(|c| c.is_ascii_alphabetic())
+            && rest.is_none_or(|r| (2..=8).contains(&r.len()) && r.chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    let lang = tag.filter(|t| ok(t)).unwrap_or("en").to_string();
+    let primary = lang.split('-').next().unwrap_or_default().to_ascii_lowercase();
+    let dir = if ["ar", "he", "fa", "ur"].contains(&primary.as_str()) { "rtl" } else { "ltr" };
+    (lang, dir)
+}
+
 #[async_trait]
 impl Site for SignSite {
     /// The signing endpoints take small JSON; the largest is a signature, which `signing::sign`
@@ -54,10 +69,11 @@ impl Site for SignSite {
             user_agent: header(&req, "user-agent").map(|u| clean(u, 500)),
             access_code: header(&req, "x-access-code").map(|c| clean(c, 64)),
             session: header(&req, "x-sign-session").map(|c| clean(c, 64)),
+            host_brand: header(&req, "x-ferrum-brand").and_then(|b| b.parse().ok()),
         };
         let tenant = req.tenant;
         let mut resp = match (req.method.as_str(), path.as_slice()) {
-            ("GET", ["s", t]) => branded_page(k, tenant, t).await?,
+            ("GET", ["s", t]) => branded_page(k, tenant, t, client.host_brand, language(header(&req, "x-ferrum-language"))).await?,
             ("GET", ["signing", t]) => signing::view(k, tenant, t, &client).await?.into_response(),
             ("GET", ["signing", t, "document"]) => match signing::document(k, tenant, t, &client, document_number(&req)).await? {
                 Gate::Open((name, bytes)) => pdf_response(&name, bytes),
@@ -108,25 +124,27 @@ fn pdf_response(name: &str, bytes: Vec<u8>) -> SiteResponse {
 /// asks the API); it loads nothing from elsewhere and runs only its own script. Where the
 /// workspace serves Sign's own interface (`ui/`, at `/sign/s/{workspace}/{token}`) the script hands
 /// over to it; links already sent keep working either way.
-async fn branded_page(k: &Kernel, tenant: uuid::Uuid, token_str: &str) -> Result<SiteResponse> {
+async fn branded_page(k: &Kernel, tenant: uuid::Uuid, token_str: &str, host_brand: Option<uuid::Uuid>, lang: (String, &str)) -> Result<SiteResponse> {
     if token::parse(token_str).is_none() {
         return Err(Error::NotFound("signing link".into()));
     }
-    page_with(token_str, &brand_head(k, tenant).await)
+    page_with(token_str, &brand_head(k, tenant, host_brand).await, &lang)
 }
 
 #[cfg(test)]
 fn page(token_str: &str) -> Result<SiteResponse> {
-    page_with(token_str, "")
+    page_with(token_str, "", &("en".into(), "ltr"))
 }
 
-/// The page with `brand` (the stylesheet link of the workspace's brand, or nothing) in its head.
-fn page_with(token_str: &str, brand: &str) -> Result<SiteResponse> {
+/// The page with `brand` (the stylesheet link of the workspace's brand, or nothing) in its head, in the language `lang`
+/// (its tag and direction; the page's own few sentences stay English: the interface proper is `ui/`).
+fn page_with(token_str: &str, brand: &str, lang: &(String, &str)) -> Result<SiteResponse> {
     if token::parse(token_str).is_none() {
         return Err(Error::NotFound("signing link".into()));
     }
     let nonce = base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 16]>());
-    let mut resp = SiteResponse::text(200, "text/html; charset=utf-8", PAGE.replace("__NONCE__", &nonce).replace("__BRAND__", brand));
+    let html = PAGE.replace("__NONCE__", &nonce).replace("__BRAND__", brand).replace("__LANG__", &lang.0).replace("__DIR__", lang.1);
+    let mut resp = SiteResponse::text(200, "text/html; charset=utf-8", html);
     resp.headers.push((
         "content-security-policy".into(),
         format!(
@@ -138,23 +156,23 @@ fn page_with(token_str: &str, brand: &str) -> Result<SiteResponse> {
     Ok(resp)
 }
 
-/// The workspace's brand stylesheet (and favicon) for the page's head, when Sign Settings name one; nothing when there is
-/// none or it cannot be read (the page then looks as it always did).
-async fn brand_head(k: &Kernel, tenant: uuid::Uuid) -> String {
+/// The brand stylesheet (and favicon) for the page's head: Sign Settings' brand, else the address's (`host_brand`), else the
+/// workspace's default; nothing when there is none or it cannot be read (the page then looks as it always did).
+async fn brand_head(k: &Kernel, tenant: uuid::Uuid, host_brand: Option<uuid::Uuid>) -> String {
     let found = async {
         let sys = signing::system(k, tenant).await?;
         let mut tx = k.db.tenant_tx(tenant).await?;
         let settings = crate::settings::load(k, &sys, &mut tx).await?;
         let slug = crate::settings::slug(&mut tx, tenant).await?;
         tx.commit().await?;
-        Ok::<_, Error>(k.public_brand(tenant, settings.brand, None).await?.map(|b| b.head(&slug)))
+        Ok::<_, Error>(k.public_brand(tenant, settings.brand, host_brand).await?.map(|b| b.head(&slug)))
     }
     .await;
     found.ok().flatten().unwrap_or_default()
 }
 
 const PAGE: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="__LANG__" dir="__DIR__"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>Sign a document</title>__BRAND__
 <style>
 :root{--fg:#1f2328;--muted:#57606a;--line:#d0d7de;--bg:#f6f8fa;--card:#fff;--accent:#1f6feb;--danger:#cf222e}
@@ -369,10 +387,24 @@ mod tests {
         let token = "A".repeat(token::TOKEN_LEN);
         let plain = String::from_utf8(page(&token).unwrap().body).unwrap();
         assert!(!plain.contains("/_brand/") && !plain.contains("__BRAND__"));
-        let resp = page_with(&token, r#"<link rel="stylesheet" href="/_brand/acme/1.css?v=abc">"#).unwrap();
+        let resp = page_with(&token, r#"<link rel="stylesheet" href="/_brand/acme/1.css?v=abc">"#, &("en".into(), "ltr")).unwrap();
         let csp = resp.headers.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.clone()).unwrap();
         assert!(String::from_utf8(resp.body).unwrap().contains(r#"<link rel="stylesheet" href="/_brand/acme/1.css?v=abc">"#));
         assert!(csp.contains("style-src 'self'") && csp.contains("default-src 'none'"), "{csp}");
+    }
+
+    /// S4-S1-lang: the page takes the platform's language (its direction with it); anything that is not a language tag
+    /// gives English.
+    #[test]
+    fn the_fallback_page_takes_the_platforms_language() {
+        let token = "A".repeat(token::TOKEN_LEN);
+        let html = |tag: &str| String::from_utf8(page_with(&token, "", &language(Some(tag))).unwrap().body).unwrap();
+        assert!(html("hi").contains(r#"<html lang="hi" dir="ltr">"#));
+        assert!(html("ar").contains(r#"<html lang="ar" dir="rtl">"#));
+        assert!(html("pt-BR").contains(r#"<html lang="pt-BR" dir="ltr">"#));
+        let hostile = html(r#""><script>"#);
+        assert!(hostile.contains(r#"<html lang="en" dir="ltr">"#) && !hostile.contains(r#""><script>""#), "not a tag: English");
+        assert_eq!(language(None), ("en".to_string(), "ltr"));
     }
 
     #[test]

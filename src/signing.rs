@@ -29,6 +29,8 @@ pub struct Client {
     pub user_agent: Option<String>,
     pub access_code: Option<String>,
     pub session: Option<String>,
+    /// The brand of the address the page was reached at (the platform's `x-ferrum-brand`).
+    pub host_brand: Option<Uuid>,
 }
 
 pub enum Reply {
@@ -278,7 +280,8 @@ pub async fn view(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Resu
         let sender = notice::sender_of(&mut tx, tenant, &o.request).await?;
         let slug = crate::settings::slug(&mut tx, tenant).await?;
         tx.commit().await?;
-        let brand = k.public_brand(tenant, settings.brand, None).await?.map(|b| b.boot(&slug));
+        // Sign Settings' brand, else the address's, else the workspace's default.
+        let brand = k.public_brand(tenant, settings.brand, c.host_brand).await?.map(|b| b.boot(&slug));
         let r = &o.request;
         let mine = o.my_fields();
         let needs = |t: &str| mine.iter().any(|f| s(f, "field_type") == Some(t));
