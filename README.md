@@ -360,7 +360,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 
 ### ✅ Recently shipped
 
-- [x] **0.7.0** Advanced and Qualified signatures through a remote signing service (a person's choice for an agent), each signer with their own certificate; signers confirmed by an identity provider; a typed signature in any script; a seal without a time stamp when the authority stays out of reach for a day.
+- [x] **0.7.0** Advanced and Qualified signatures through a remote signing service (a person's choice for an agent), each signer with their own certificate; signers confirmed by an identity provider; a typed signature in any script; a seal without a time stamp only when the authority cannot be reached for a day after the last signature (said on the certificate and in the trail).
 - [x] **0.6.1** Security fixes to the digital seal: a seal key given with Set Seal no longer reaches the audit trail; a seal certificate out of its dates or not issued for signing is refused; PAdES baseline signed attributes; an attachment only after the signer's one-time code. **Upgrade note:** a seal key given with Set Seal before this release was recorded in the audit trail: replace the key and certificate.
 - [x] **0.6.0** Dropdown, choice-box, number and attachment fields; several documents in one request; the workspace's wording as message templates, brand and its own consent sentence; a digital seal (PAdES, no later change allowed) on every finished document with the audit trail inside it and an optional time stamp; bulk send; embedding on allowed sites.
 - [x] **0.5.3** A workspace that already holds a Completed request without its seal still upgrades; upkeep seals it. A signed-in customer opens a signing link like anyone.

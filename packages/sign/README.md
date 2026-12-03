@@ -41,7 +41,7 @@ Administrators can do everything. Signers need no account.
 | `seal` | `Workspace Key` | `Workspace Key`: every finished document carries the workspace's digital seal; `None`: no seal |
 | `seal_certificate` | made with the first seal | read-only PEM: the seal's certificate, then its chain. A self-signed P-256 certificate (ten years) is made at the first seal |
 | `seal_key` | made with the first seal | secret (vault, never shown): the seal's private key, PKCS#8 on P-256 or P-384 |
-| `timestamp_connection` | empty | the name of a time-stamping authority's connection (a copy of the `sign_timestamp` template): every seal then carries its RFC 3161 stamp. If the authority stays out of reach, the seal is made without a stamp a day after the last signature |
+| `timestamp_connection` | empty | the name of a time-stamping authority's connection (a copy of the `sign_timestamp` template): every seal then carries its RFC 3161 stamp. The authority is always asked; only when it cannot be reached and a day has passed since the last signature is the seal made without a stamp, and the certificate and the Completed event say so |
 | `bulk_per_day` | 2000 (1–100000) | requests bulk sends may make in any 24 hours |
 | `brand` | empty | the Brand signers see on the signing page |
 | `consent_text` | empty | what signers agree to, in the workspace's own words (empty: Sign's sentence in the signer's language); printed on the certificate |

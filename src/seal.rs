@@ -19,8 +19,19 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-/// Hours after the last signature after which a seal is made without the time-stamping authority's stamp.
+/// Hours after the last signature after which a seal is made without the time-stamping authority's stamp, when the
+/// authority cannot be reached.
 pub const UNSTAMPED_AFTER_HOURS: i64 = 24;
+
+/// Whether the seal asks the time-stamping authority (when the workspace uses one).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stamping {
+    /// Asked; `late`: a day has passed since the last signature, so an authority that cannot be reached no longer holds
+    /// the seal back.
+    Ask { late: bool },
+    /// Not asked: it was unreachable for a day (the certificate says so).
+    Unreachable,
+}
 
 /// A request an older release let complete without its seal (the database now refuses it, `sign_completed_is_sealed`,
 /// but rows from before are not checked): Completed, with no sealed PDF or no hash of it.
@@ -47,15 +58,12 @@ pub async fn seal(k: &Kernel, tenant: Uuid, request: Uuid) -> Result<bool> {
         return Ok(false);
     }
     let trail = event::list(&mut tx, tenant, request).await?;
-    let mut settings = settings::load(k, &sys, &mut tx).await?;
-    // A day after the last signature with the seal still not made (the time-stamping authority out of reach), the seal is
-    // made without a time stamp, and the certificate says so: a document is never held back for ever by the authority.
-    // ponytail: past the day the authority is not tried again even if it is back; try it first if that matters.
+    let settings = settings::load(k, &sys, &mut tx).await?;
+    // The authority is always asked. Only when it cannot be reached and a day has passed since the last signature is the
+    // seal made without a time stamp, and the certificate and the trail say so: a document is never held back for ever by
+    // the authority, nor sealed unstamped while it answers.
     let last_signed = rows(&doc, "signers").iter().filter_map(|r| time(r, "signed_at")).max();
-    if settings.timestamp_connection.is_some() && last_signed.is_some_and(|t| now() - t > chrono::Duration::hours(UNSTAMPED_AFTER_HOURS)) {
-        tracing::warn!(tenant = %tenant, %request, "sealing without a time stamp: the authority was out of reach for a day");
-        settings.timestamp_connection = None;
-    }
+    let late = last_signed.is_some_and(|t| now() - t > chrono::Duration::hours(UNSTAMPED_AFTER_HOURS));
     let sender = notice::sender_of(&mut tx, tenant, &doc).await?;
     // The workspace's seal key (made now if this is the first seal), unless it chose none.
     let digital = match crate::seal_key::load(k, &mut tx, tenant).await {
@@ -69,8 +77,19 @@ pub async fn seal(k: &Kernel, tenant: Uuid, request: Uuid) -> Result<bool> {
     tx.commit().await?;
     // An old Completed request keeps the moment it completed.
     let completed_at = if legacy(&doc) { time(&doc, "completed_at").unwrap_or_else(now) } else { now() };
+    let mut unstamped = false;
     let built = if ready(&doc) {
-        build(k, &sys, &doc, &trail, &settings, sender, completed_at, digital).await
+        match build(k, &sys, &doc, &trail, &settings, sender.clone(), completed_at, digital.clone(), Stamping::Ask { late }).await {
+            Ok(Some(b)) => Ok(b),
+            Ok(None) => {
+                tracing::warn!(tenant = %tenant, %request, "sealing without a time stamp: the authority was unreachable for a day");
+                unstamped = true;
+                build(k, &sys, &doc, &trail, &settings, sender, completed_at, digital, Stamping::Unreachable)
+                    .await
+                    .and_then(|b| b.ok_or_else(|| Error::internal("a seal without a time stamp asked for one")))
+            }
+            Err(e) => Err(e),
+        }
     } else {
         Err(Error::invalid("the request is Completed without every signature; a person must look at it"))
     };
@@ -82,8 +101,11 @@ pub async fn seal(k: &Kernel, tenant: Uuid, request: Uuid) -> Result<bool> {
         }
     };
     let sha = hex::encode(Sha256::digest(&sealed.bytes));
-    let details =
+    let mut details =
         format!("Sealed PDF SHA-256 {sha} ({} pages); signed document SHA-256 {} (its first {} bytes)", sealed.pages, sealed.signed_sha256, sealed.signed_len);
+    if unstamped {
+        details.push_str(". Sealed without a time stamp: the authority was unreachable");
+    }
     let done = with_retry(|| complete(k, &sys, request, file, &extra, certificate.as_ref(), &sha, &details, completed_at)).await;
     match done {
         Ok(true) => Ok(true),
@@ -129,7 +151,9 @@ struct Extra {
 }
 
 /// Renders and stores the sealed PDFs (not yet attached to anything): every further document signed with its own values,
-/// then the main one with the certificate, which lists them all.
+/// then the main one with the certificate, which lists them all. `Ok(None)`: the authority was unreachable a day after the
+/// last signature; nothing is kept, and the seal is to be built again without asking it.
+#[allow(clippy::too_many_arguments)]
 async fn build(
     k: &Kernel,
     sys: &Ctx,
@@ -139,9 +163,10 @@ async fn build(
     sender: Option<(String, String)>,
     completed_at: DateTime<Utc>,
     digital: Option<crate::seal_key::SealKey>,
-) -> Result<Built> {
+    stamping: Stamping,
+) -> Result<Option<Built>> {
     if crate::provider::digital(doc) {
-        return build_digital(k, sys, doc, trail, settings, sender, completed_at, digital).await;
+        return build_digital(k, sys, doc, trail, settings, sender, completed_at, digital, stamping).await;
     }
     let docs = document::documents(doc);
     let main = docs.iter().find(|d| d.n == 1).ok_or_else(|| Error::invalid("the request has no document"))?;
@@ -174,7 +199,7 @@ async fn build(
     let marks = stamps(doc, 1).map_err(Error::invalid)?;
     let more = extra.iter().map(|e| (e.n, e.name.clone(), e.original_sha.clone(), e.sha.clone())).collect();
     let note = match &digital {
-        Some(d) => Some(SealNote { subject: d.subject(), certificate_sha256: d.certificate_sha256()?, stamped: settings.timestamp_connection.is_some() }),
+        Some(d) => Some(SealNote::new(d, settings, stamping)?),
         None => None,
     };
     let cert = Certificate::new(doc, trail, settings, sender, completed_at, more, note);
@@ -187,12 +212,20 @@ async fn build(
     // (outside any transaction) the time-stamping authority's stamp of the signature when the workspace uses one.
     if let Some(digital) = digital {
         let bytes = std::mem::take(&mut sealed.bytes);
-        sealed.bytes = workspace_seal(k, sys, bytes, trail, settings, completed_at, digital).await?;
+        match workspace_seal(k, sys, bytes, trail, settings, completed_at, digital, stamping).await? {
+            Some(b) => sealed.bytes = b,
+            None => {
+                for e in &extra {
+                    let _ = k.delete_file(sys, e.file).await;
+                }
+                return Ok(None);
+            }
+        }
     }
     let title: String = s(doc, "title").unwrap_or("document").chars().filter(|c| c.is_alphanumeric() || " -_.,()".contains(*c)).take(100).collect();
     let name = format!("{} - signed.pdf", if title.trim().is_empty() { s(doc, "number").unwrap_or("document") } else { title.trim() });
     let file = store(name, sealed.bytes.clone()).await?;
-    Ok(Built { file, sealed, extra, certificate: None })
+    Ok(Some(Built { file, sealed, extra, certificate: None }))
 }
 
 async fn store_pdf(k: &Kernel, sys: &Ctx, name: String, bytes: Vec<u8>) -> Result<Uuid> {
@@ -201,7 +234,8 @@ async fn store_pdf(k: &Kernel, sys: &Ctx, name: String, bytes: Vec<u8>) -> Resul
 }
 
 /// The workspace seal's signature (and time stamp) on `bytes`, when the workspace has a seal: its certification, the audit
-/// trail embedded.
+/// trail embedded. `Ok(None)`: the authority cannot be reached and the seal is late (`Stamping::Ask { late: true }`).
+#[allow(clippy::too_many_arguments)]
 async fn workspace_seal(
     k: &Kernel,
     sys: &Ctx,
@@ -210,17 +244,24 @@ async fn workspace_seal(
     settings: &settings::Settings,
     at: DateTime<Utc>,
     seal: crate::seal_key::SealKey,
-) -> Result<Vec<u8>> {
+    stamping: Stamping,
+) -> Result<Option<Vec<u8>>> {
     let json = serde_json::to_vec(&trail_json(trail)).map_err(|e| Error::internal(e.to_string()))?;
     let begun = tokio::task::spawn_blocking(move || crate::pades::begin(&bytes, &seal, &json, at))
         .await
         .map_err(|_| Error::internal("sealing the PDF failed"))?
         .map_err(Error::invalid)?;
-    let token = match &settings.timestamp_connection {
-        Some(connection) => Some(crate::tsa::stamp(k, sys, connection, &crate::tsa::imprint_of(begun.signature())).await?.0),
-        None => None,
+    let token = match (&settings.timestamp_connection, stamping) {
+        (Some(connection), Stamping::Ask { late }) => match crate::tsa::stamp(k, sys, connection, &crate::tsa::imprint_of(begun.signature())).await {
+            Ok((token, _)) => Some(token),
+            // Unreachable a day after the last signature: sealed without it. Before the day, or any other failure: the
+            // seal waits (upkeep's reseal tries again).
+            Err(Error::Unavailable(_)) if late => return Ok(None),
+            Err(e) => return Err(e),
+        },
+        _ => None,
     };
-    begun.finish(token.as_deref()).map_err(Error::invalid)
+    begun.finish(token.as_deref()).map(Some).map_err(Error::invalid)
 }
 
 /// An Advanced or Qualified request: the signed document is the working file as the last signer left it (its pages carry
@@ -236,7 +277,8 @@ async fn build_digital(
     sender: Option<(String, String)>,
     completed_at: DateTime<Utc>,
     digital: Option<crate::seal_key::SealKey>,
-) -> Result<Built> {
+    stamping: Stamping,
+) -> Result<Option<Built>> {
     let file = s(doc, "working_document").and_then(document::file_id).ok_or_else(|| Error::invalid("no digital signature is on the request"))?;
     let bytes = document::bytes(k, sys.tenant, file).await.map_err(|e| Error::invalid(format!("the signed document cannot be read: {e}")))?;
     let sha = hex::encode(Sha256::digest(&bytes));
@@ -245,7 +287,7 @@ async fn build_digital(
     }
     let pages = pdf::inspect(&bytes).map_err(Error::invalid)?.len();
     let note = match &digital {
-        Some(d) => Some(SealNote { subject: d.subject(), certificate_sha256: d.certificate_sha256()?, stamped: settings.timestamp_connection.is_some() }),
+        Some(d) => Some(SealNote::new(d, settings, stamping)?),
         None => None,
     };
     let mut cert = Certificate::new(doc, trail, settings, sender, completed_at, vec![], note);
@@ -264,7 +306,10 @@ async fn build_digital(
         .map_err(|_| Error::internal("writing the certificate failed"))?
         .map_err(Error::invalid)?;
     if let Some(d) = digital {
-        certificate = workspace_seal(k, sys, certificate, trail, settings, completed_at, d).await?;
+        match workspace_seal(k, sys, certificate, trail, settings, completed_at, d, stamping).await? {
+            Some(b) => certificate = b,
+            None => return Ok(None),
+        }
     }
     let title: String = s(doc, "title").unwrap_or("document").chars().filter(|c| c.is_alphanumeric() || " -_.,()".contains(*c)).take(100).collect();
     let title = if title.trim().is_empty() { s(doc, "number").unwrap_or("document").to_string() } else { title.trim().to_string() };
@@ -277,12 +322,12 @@ async fn build_digital(
             return Err(e);
         }
     };
-    Ok(Built {
+    Ok(Some(Built {
         file: sealed_file,
         sealed: pdf::Sealed { bytes, signed_len: 0, signed_sha256: sha, pages },
         extra: vec![],
         certificate: Some((cert_file, cert_sha)),
-    })
+    }))
 }
 
 /// Completes the request with the stored sealed PDF, if it is still ready.
@@ -400,7 +445,22 @@ async fn failed(k: &Kernel, sys: &Ctx, doc: &Doc, e: &Error) {
 pub struct SealNote {
     pub subject: String,
     pub certificate_sha256: String,
+    /// A time-stamping authority's token is embedded in the seal.
     pub stamped: bool,
+    /// The workspace uses an authority, but it was unreachable for a day after the last signature: sealed without it.
+    pub unreachable: bool,
+}
+
+impl SealNote {
+    fn new(seal: &crate::seal_key::SealKey, settings: &settings::Settings, stamping: Stamping) -> Result<SealNote> {
+        Ok(SealNote {
+            subject: seal.subject(),
+            certificate_sha256: seal.certificate_sha256()?,
+            // Asked, the seal is made only with the token (else it fails or is built again as unreachable).
+            stamped: settings.timestamp_connection.is_some() && stamping != Stamping::Unreachable,
+            unreachable: stamping == Stamping::Unreachable,
+        })
+    }
 }
 
 /// The kind of signature every document sealed here carries (DC-43): what it is and what it is not.
@@ -510,7 +570,13 @@ impl Certificate {
                     "Sealed with the workspace's key: {} · certificate SHA-256 {} · {}",
                     d.subject,
                     d.certificate_sha256,
-                    if d.stamped { "time-stamped by a time-stamping authority" } else { "not time-stamped" }
+                    if d.stamped {
+                        "time-stamped by a time-stamping authority"
+                    } else if d.unreachable {
+                        "not time-stamped: the time-stamping authority was unreachable for a day"
+                    } else {
+                        "not time-stamped"
+                    }
                 ),
             ));
         }

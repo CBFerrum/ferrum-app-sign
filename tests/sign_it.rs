@@ -3341,44 +3341,151 @@ fn a_tsa_answer_is_kept_in_the_signature() {
     run(time_stamped());
 }
 
-/// S11-G5: with a time-stamping authority, the seal carries its stamp (the verify names its time); with the authority out
-/// of reach, sealing fails and is retried, and a day after the last signature the seal is made without a stamp.
+/// S11-G5: with a time-stamping authority, the seal carries its stamp (the verify names its time). What happens when the
+/// authority cannot be reached is in the sign-L1 tests below.
 async fn time_stamped() {
     let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
     let acme = t.tenant("acme", &["sign"], "UTC").await;
     let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
     let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
     let base = stand_in_tsa().await;
-    let tsa: ferrum_kernel::connections::ConnectionInput = serde_json::from_value(json!({"name": "tsa", "label": "TSA", "enabled": true, "description": {
-        "base": base, "apps": ["sign"], "operations": {"stamp": {"method": "POST", "path": "/",
-            "body": {"file": "{{ inputs.request_file }}", "content_type": "application/timestamp-query", "max_bytes": 4096},
-            "result": {"token_file": {"file": {"max_bytes": 65536}}}, "inputs": ["request_file"], "changes": false}}}}))
-    .unwrap();
-    t.k.save_connection_def(&acme.admin, None, &tsa).await.expect("the authority");
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa", &base)).await.expect("the authority");
     let pdf = contract_pdf("Stamped");
     let body = json!({"consent": true, "signature": {"text": "Cleo Client"}});
     // Sending makes the settings row; then the authority is chosen.
     let (first, token) = t.one_signer_request(&asha, "Stamped", &pdf).await;
     let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
     t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa"})), None).await.unwrap();
-    t.sign(&acme, &token, None, body.clone()).await.unwrap();
+    t.sign(&acme, &token, None, body).await.unwrap();
     let verdict = t.action(&asha, first, "verify", json!({})).await;
     assert_eq!((verdict["valid"].clone(), verdict["seal"]["timestamp"].clone()), (json!(true), json!(STAMPED_AT)), "{verdict}");
+}
 
-    // Out of reach: no seal, retried; a day after the last signature, sealed without a stamp.
-    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "nowhere"})), None).await.unwrap();
-    let (late, token) = t.one_signer_request(&asha, "Late", &pdf).await;
-    t.sign(&acme, &token, None, body).await.unwrap();
-    let r = t.get(&asha, "SignRequest", late).await;
-    assert_eq!(r["status"], json!("In Progress"), "not sealed while the authority is out of reach");
+/// A connection to an RFC 3161 authority at `base`, as a copy of the Sign Timestamp template would be.
+fn tsa_connection(name: &str, base: &str) -> ferrum_kernel::connections::ConnectionInput {
+    serde_json::from_value(json!({"name": name, "label": name, "enabled": true, "description": {
+        "base": base, "apps": ["sign"], "operations": {"stamp": {"method": "POST", "path": "/",
+            "body": {"file": "{{ inputs.request_file }}", "content_type": "application/timestamp-query", "max_bytes": 4096},
+            "result": {"token_file": {"file": {"max_bytes": 65536}}}, "inputs": ["request_file"], "changes": false}}}}))
+    .unwrap()
+}
+
+/// An authority out of service: every request is answered 503.
+async fn stand_in_down() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut chunk = [0u8; 8192];
+            let _ = sock.read(&mut chunk).await;
+            let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Every text run on the pages of a request's sealed PDF, decoded and joined by spaces (the certificate wraps its lines
+/// between words, so a sentence reads whole).
+async fn sealed_text(t: &T, ctx: &Ctx, request: Uuid) -> String {
+    let doc = t.get(ctx, "SignRequest", request).await;
+    let file: Uuid = doc["sealed_document"].as_str().expect("a sealed PDF")[7..].parse().unwrap();
+    let (_, _, bytes) = t.k.read_file(ctx, file).await.unwrap();
+    let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+    let mut out = Vec::new();
+    for (_, page) in pdf.get_pages() {
+        let content = String::from_utf8_lossy(&pdf.get_page_content(page)).to_string();
+        for part in content.split('<').skip(1) {
+            if let Some((hex, rest)) = part.split_once('>')
+                && rest.trim_start().starts_with("Tj")
+                && let Ok(b) = hex::decode(hex)
+            {
+                out.push(String::from_utf8_lossy(&b).to_string());
+            }
+        }
+    }
+    out.join(" ")
+}
+
+/// sign-L1's setting: the workspace's seal asks `tsa-down` (503 to everything), `tsa` (answering) is beside it; one request
+/// is signed and its seal waits, the signature and the request's last change moved `hours` back.
+async fn waiting_seal(hours: i64) -> (T, Tenant, Ctx, Ctx, Uuid, Uuid) {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
+    let (up, down) = (stand_in_tsa().await, stand_in_down().await);
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa", &up)).await.expect("the authority");
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa-down", &down)).await.expect("the authority out of service");
+    let (id, token) = t.one_signer_request(&asha, "Late", &contract_pdf("Late")).await;
+    let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa-down"})), None).await.unwrap();
+    t.sign(&acme, &token, None, json!({"consent": true, "signature": {"text": "Cleo Client"}})).await.unwrap();
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null(), "not sealed while the authority answers 503: {r:?}");
     let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
-    t.sql(&acme, &format!("update {signers} set signed_at = now() - interval '25 hours' where tenant_id = $1 and parent_id = $2"), late).await.unwrap();
-    t.sql(&acme, "update e_sign_request set updated_at = now() - interval '25 hours' where tenant_id = $1 and id = $2", late).await.unwrap();
+    t.sql(&acme, &format!("update {signers} set signed_at = now() - make_interval(hours => {hours}) where tenant_id = $1 and parent_id = $2"), id)
+        .await
+        .unwrap();
+    t.sql(&acme, &format!("update e_sign_request set updated_at = now() - make_interval(hours => {hours}) where tenant_id = $1 and id = $2"), id)
+        .await
+        .unwrap();
+    (t, acme, asha, mira, settings, id)
+}
+
+#[test]
+fn a_late_seal_still_takes_a_time_stamp_when_the_authority_answers() {
+    run(late_seal_stamped());
+}
+
+/// sign-L1: a day after the last signature the authority is still asked; when it answers, the seal carries its stamp.
+async fn late_seal_stamped() {
+    let (t, acme, asha, mira, settings, id) = waiting_seal(25).await;
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa"})), None).await.unwrap();
     t.maintenance(&acme).await;
-    let verdict = t.action(&asha, late, "verify", json!({})).await;
+    let verdict = t.action(&asha, id, "verify", json!({})).await;
+    assert_eq!(
+        (verdict["status"].clone(), verdict["valid"].clone(), verdict["seal"]["timestamp"].clone()),
+        (json!("Completed"), json!(true), json!(STAMPED_AT)),
+        "late, the seal still holds the authority's token: {verdict}"
+    );
+    let text = sealed_text(&t, &asha, id).await;
+    assert!(text.contains("time-stamped by a time-stamping authority"), "{text}");
+    assert!(!event_details(&t, &acme, id, "Completed").await.contains("Sealed without a time stamp"));
+}
+
+#[test]
+fn an_unreachable_authority_after_a_day_seals_without_a_stamp_and_says_so() {
+    run(unreachable_after_a_day());
+}
+
+/// sign-L1: unreachable (503) a day after the last signature: sealed without a stamp, and the certificate and the
+/// Completed event say why.
+async fn unreachable_after_a_day() {
+    let (t, acme, asha, _, _, id) = waiting_seal(25).await;
+    t.maintenance(&acme).await;
+    let verdict = t.action(&asha, id, "verify", json!({})).await;
     assert_eq!(
         (verdict["status"].clone(), verdict["valid"].clone(), verdict["seal"]["valid"].clone(), verdict["seal"]["timestamp"].clone()),
         (json!("Completed"), json!(true), json!(true), Value::Null),
         "{verdict}"
     );
+    let text = sealed_text(&t, &asha, id).await;
+    assert!(text.contains("not time-stamped: the time-stamping authority was unreachable for a day"), "{text}");
+    let details = event_details(&t, &acme, id, "Completed").await;
+    assert!(details.contains("Sealed without a time stamp: the authority was unreachable"), "{details}");
+}
+
+#[test]
+fn an_unreachable_authority_within_the_day_leaves_the_request_unsealed() {
+    run(unreachable_within_the_day());
+}
+
+/// sign-L1: unreachable an hour after the last signature: the seal fails and waits for upkeep to try again.
+async fn unreachable_within_the_day() {
+    let (t, acme, asha, _, _, id) = waiting_seal(1).await;
+    let outcome = ferrum_app_sign::maintenance(&t.k, acme.id).await;
+    assert!(matches!(outcome, Err(Error::Unavailable(_))), "the seal is not made: {outcome:?}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "{r:?}");
 }
