@@ -861,7 +861,7 @@ pub async fn reassign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw
                 // certificate and identity go, and a new nonce makes its state count no more.
                 json!({"name": name, "email": email, "status": "Sent", "sent_at": ts(now()), "viewed_at": null, "failed_attempts": 0, "locked_until": null,
                        "identity_verified_at": null, "identity_channel": null, "reassigned_from": format!("{was}: {reason}"),
-                       "pending_digest": null, "pending_until": ts(now()), "pending_base": null,
+                       "pending_digest": null, "pending_until": ts(now()), "pending_base": null, "pending_made": null, "pending_window": null,
                        "certificate_subject": null, "certificate_issuer": null, "certificate_serial": null, "certificate_chain": null,
                        "provider_subject": null, "provider_reference": null, "assurance": null,
                        "provider_nonce": hex::encode(rand::random::<[u8; 16]>())}),

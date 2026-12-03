@@ -37,6 +37,9 @@ const STATE: &[u8] = b"ferrum-sign/provider/v1";
 const PKCE: &[u8] = b"ferrum-sign/pkce/v1";
 /// Minutes a provider step, and a prepared revision, last.
 pub const MINUTES: i64 = 15;
+/// Revisions prepared for one signer in [`PREPARE_WINDOW_MINUTES`], at most: each is a PDF built and stored.
+const MAX_PREPARED: i64 = 5;
+const PREPARE_WINDOW_MINUTES: i64 = 15;
 /// Certificates in a provider's chain, at most.
 const MAX_CHAIN: usize = 10;
 
@@ -471,6 +474,20 @@ pub async fn start(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Res
                 n
             }
         };
+        // Each phase-2 start builds and stores a revision: counted per signer, under the request's lock.
+        if phase == 2 {
+            let made = crate::int(&o.signer, "pending_made");
+            let counted = match time(&o.signer, "pending_window") {
+                Some(w) if now() - w < chrono::Duration::minutes(PREPARE_WINDOW_MINUTES) => {
+                    if made >= MAX_PREPARED {
+                        return Err(Error::TooManyRequests("too many attempts to sign: try again in a few minutes".into()));
+                    }
+                    json!({"pending_made": made + 1})
+                }
+                _ => json!({"pending_window": ts(now()), "pending_made": 1}),
+            };
+            set_signer(k, &sys, &mut tx, doc_id(&o.signer)?, counted).await?;
+        }
         tx.commit().await?;
         Ok((o.request, o.signer, o.key, provider, out.site_url("provider/return"), phase, nonce))
     })

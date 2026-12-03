@@ -3071,6 +3071,44 @@ async fn digital_unstamped() {
 }
 
 #[test]
+fn preparing_a_signature_is_limited_per_signer() {
+    run(prepare_limited());
+}
+
+/// sign-L6: each phase-2 start builds and stores a revision; five in a quarter hour per signer, the sixth is refused, and
+/// a quarter hour later it is allowed again.
+async fn prepare_limited() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (seen, authority, _) = providers(&t, &acme).await;
+    let d = json!({"title": "Limited", "document": t.upload(&asha, "l.pdf", &contract_pdf("Limited")).await, "signature_level": "Qualified",
+        "signing_provider": "qtsp", "signers": [{"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
+        "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    acting_for(&seen, &authority, "Ana Alves", "ana@client.test");
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
+    let start = || {
+        let (t, acme, path) = (&t, &acme, format!("/signing/{ana}/provider/start"));
+        async move { t.json(acme, "POST", &path, None, Some(json!({}))).await }
+    };
+    for n in 1..=5 {
+        let (_, step) = start().await.unwrap_or_else(|e| panic!("start {n}: {e:?}"));
+        assert!(step["redirect"].is_string() && step["phase"] == json!(2), "start {n}: {step}");
+    }
+    let m = refused(start().await, "too many");
+    assert!(m.contains("too many attempts to sign: try again in a few minutes"), "{m}");
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    t.sql(&acme, &format!("update {signers} set pending_window = pending_window - interval '16 minutes' where tenant_id = $1 and parent_id = $2"), id)
+        .await
+        .unwrap();
+    let (_, step) = start().await.expect("a quarter hour later");
+    assert!(step["redirect"].is_string(), "{step}");
+}
+
+#[test]
 fn two_digital_signers_of_one_order_both_end_up_in_the_document() {
     run(same_order());
 }
