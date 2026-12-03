@@ -305,7 +305,7 @@ pub(crate) async fn send(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<Value> {
     if let Some(name) = crate::provider::connection_of(doc).filter(|_| errors.is_empty()) {
         let wanted = if crate::provider::digital(doc) { "signing" } else { "identity" };
         let field = if wanted == "signing" { "signing_provider" } else { "identity_provider" };
-        match crate::provider::load(hc.tx, ctx.tenant, name).await {
+        match crate::provider::load(hc.tx, ctx.tenant, name, k.settings.webhooks_allow_private).await {
             Ok(p) if p.role == "signing" || wanted == "identity" => {}
             Ok(_) => errors.push(FieldError::new(field, format!("{name} only confirms who people are; a trust service signs"))),
             Err(e) => errors.push(FieldError::new(field, e.to_string())),

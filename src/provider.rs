@@ -71,10 +71,13 @@ pub struct Provider {
     pub room: usize,
     /// `scheme://host` of the base, and of each allowed host (https).
     hosts: Vec<String>,
+    /// http addresses are taken (the operator allows private addresses, as in tests); else https only.
+    allow_http: bool,
 }
 
 impl Provider {
-    pub fn from_description(name: &str, d: &Value) -> std::result::Result<Provider, String> {
+    /// `allow_http`: the operator's `webhooks_allow_private` (tests); otherwise the base must be https.
+    pub fn from_description(name: &str, d: &Value, allow_http: bool) -> std::result::Result<Provider, String> {
         let m = d.pointer("/meta/sign").ok_or_else(|| format!("the connection {name} is not described for Sign (meta.sign)"))?;
         let text = |k: &str| m.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
         let role = text("role").ok_or("meta.sign.role is missing")?;
@@ -85,7 +88,8 @@ impl Provider {
         if !matches!(returns.as_str(), "raw_signature" | "cms") {
             return Err(format!("meta.sign.returns {returns} is neither raw_signature nor cms"));
         }
-        let mut hosts = vec![origin(d.get("base").and_then(Value::as_str).unwrap_or_default()).ok_or("the connection's base is not an address")?];
+        let mut hosts =
+            vec![origin(d.get("base").and_then(Value::as_str).unwrap_or_default(), allow_http).ok_or("the connection's base is not an https address")?];
         for h in d.get("allowed_hosts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             hosts.push(format!("https://{}", h.trim().to_lowercase()));
         }
@@ -116,6 +120,7 @@ impl Provider {
             role,
             returns,
             hosts,
+            allow_http,
         };
         if p.role == "signing" && p.authorize.is_none() {
             return Err("meta.sign.authorize is missing: a signing service needs it".into());
@@ -130,7 +135,7 @@ impl Provider {
         for (k, v) in vars {
             out = out.replace(&format!("{{{k}}}"), &percent(v));
         }
-        match origin(&out) {
+        match origin(&out, self.allow_http) {
             Some(o) if self.hosts.contains(&o) => Ok(out),
             _ => Err(Error::invalid(format!("the connection {} would send the signer to a host that is not its own", self.name))),
         }
@@ -271,12 +276,14 @@ fn since_epoch() -> std::time::Duration {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
 }
 
-/// `scheme://host[:port]` of an address, in lower case: https, or http (only a base the platform allowed, as in tests).
-fn origin(url: &str) -> Option<String> {
+/// `scheme://host[:port]` of an address, in lower case: https, or http only when `allow_http` (the operator allows private
+/// addresses, as in tests).
+fn origin(url: &str, allow_http: bool) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_lowercase();
     let host = rest.split(['/', '?', '#']).next()?.to_lowercase();
-    ((scheme == "https" || scheme == "http") && !host.is_empty() && !host.contains('@') && !host.contains('\\')).then(|| format!("{scheme}://{host}"))
+    ((scheme == "https" || (allow_http && scheme == "http")) && !host.is_empty() && !host.contains('@') && !host.contains('\\'))
+        .then(|| format!("{scheme}://{host}"))
 }
 
 /// A value as a URL query takes it: unreserved characters as they are, every other byte `%XX`.
@@ -285,15 +292,15 @@ fn percent(v: &str) -> String {
 }
 
 /// The provider connection `name` of the workspace, as Sign reads it; refused when it is missing, turned off or not
-/// described for Sign.
-pub async fn load(tx: &mut Tx, tenant: Uuid, name: &str) -> Result<Provider> {
+/// described for Sign. `allow_http`: the operator's `webhooks_allow_private`.
+pub async fn load(tx: &mut Tx, tenant: Uuid, name: &str, allow_http: bool) -> Result<Provider> {
     let d: Option<Value> = sqlx::query_scalar("select description from conn where tenant_id = $1 and name = $2 and enabled")
         .bind(tenant)
         .bind(name)
         .fetch_optional(&mut **tx)
         .await?;
     let d = d.ok_or_else(|| Error::invalid(format!("the connection {name} does not exist or is turned off")))?;
-    Provider::from_description(name, &d).map_err(Error::invalid)
+    Provider::from_description(name, &d, allow_http).map_err(Error::invalid)
 }
 
 // ───────────────────────────── the round trip's state ─────────────────────────────
@@ -454,7 +461,7 @@ pub async fn start(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Res
             (true, false) => return Err(Error::invalid("your identity is already confirmed")),
         };
         let name = connection_of(&o.request).ok_or_else(|| Error::invalid("the request names no provider"))?.to_string();
-        let provider = load(&mut tx, sys.tenant, &name).await?;
+        let provider = load(&mut tx, sys.tenant, &name, k.settings.webhooks_allow_private).await?;
         let out = Outbox::load(k, &sys, &mut tx).await?;
         let nonce = match s(&o.signer, "provider_nonce") {
             Some(n) => n.to_string(),
@@ -585,7 +592,7 @@ pub async fn back(k: &Kernel, tenant: Uuid, query: &Map<String, Value>, c: &Clie
     let signer = rows(&request, "signers").into_iter().find(|r| id(r, "id") == Some(sid)).ok_or_else(not_found)?;
     let name = connection_of(&request).ok_or_else(not_found)?.to_string();
     let out = Outbox::load(k, &sys, &mut tx).await?;
-    let provider = load(&mut tx, tenant, &name).await;
+    let provider = load(&mut tx, tenant, &name, k.settings.webhooks_allow_private).await;
     tx.commit().await?;
     let page = if notice::linked(&signer) { out.session_link(&request, &signer, 60, false)?.0 } else { out.link(&request, &signer)? };
     let to = |outcome: &str| SiteResponse {
@@ -933,7 +940,7 @@ mod tests {
         let mut d = described("https://qtsp.example/a");
         let anchor = ca.1.to_pem(x509_cert::der::pem::LineEnding::LF).unwrap();
         d["meta"]["sign"]["trust_anchors"] = json!([{"pem": anchor, "qualified": true}]);
-        let p = Provider::from_description("qtsp", &d).unwrap();
+        let p = Provider::from_description("qtsp", &d, false).unwrap();
         let key = Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
         let leaf = crate::seal_key::issue(&key, "Ana Alves", Some((&ca.0, &ca.1)), false, Some("ana@client.test")).unwrap();
         assert_eq!(p.verify_chain(std::slice::from_ref(&leaf), since_epoch()), Ok(true), "issued by the qualified anchor");
@@ -945,9 +952,9 @@ mod tests {
         let later = since_epoch() + std::time::Duration::from_secs(20 * 365 * 24 * 3600);
         assert!(p.verify_chain(std::slice::from_ref(&leaf), later).is_err(), "out of its dates");
         d["meta"]["sign"]["trust_anchors"][0]["qualified"] = json!(false);
-        assert_eq!(Provider::from_description("qtsp", &d).unwrap().verify_chain(&[leaf], since_epoch()), Ok(false), "an anchor not marked qualified");
+        assert_eq!(Provider::from_description("qtsp", &d, false).unwrap().verify_chain(&[leaf], since_epoch()), Ok(false), "an anchor not marked qualified");
         d["meta"]["sign"]["trust_anchors"] = json!([]);
-        assert!(Provider::from_description("qtsp", &d).unwrap_err().contains("trust_anchors"));
+        assert!(Provider::from_description("qtsp", &d, false).unwrap_err().contains("trust_anchors"));
     }
 
     #[test]
@@ -955,7 +962,7 @@ mod tests {
         let ca = authority();
         let mut d = described("https://qtsp.example/a");
         d["meta"]["sign"]["trust_anchors"] = json!([{"pem": ca.1.to_pem(x509_cert::der::pem::LineEnding::LF).unwrap(), "qualified": true}]);
-        let p = Provider::from_description("qtsp", &d).unwrap();
+        let p = Provider::from_description("qtsp", &d, false).unwrap();
         let key = Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
         let with = |uses: &[&str]| crate::seal_key::issue_for(&key, "Ana", Some((&ca.0, &ca.1)), false, Some("ana@client.test"), uses).unwrap();
         assert!(p.verify_chain(&[with(&["1.3.6.1.5.5.7.3.1", "1.3.6.1.5.5.7.3.2"])], since_epoch()).is_err(), "server and client authentication only");
@@ -983,7 +990,7 @@ mod tests {
 
     #[test]
     fn meta_urls_stay_on_the_connections_hosts() {
-        let p = Provider::from_description("qtsp", &described("https://qtsp.example/oauth2/authorize?client_id={client_id}")).unwrap();
+        let p = Provider::from_description("qtsp", &described("https://qtsp.example/oauth2/authorize?client_id={client_id}"), true).unwrap();
         assert!(p.url("https://qtsp.example/oauth2/authorize?client_id={client_id}", &[("client_id", "a")]).is_ok());
         assert!(p.url("https://login.qtsp.example/authorize", &[]).is_ok(), "an allowed host");
         for bad in ["https://evil.example/x", "http://qtsp.example/x", "https://qtsp.example@evil.example/x", "javascript:alert(1)", "{x}"] {
@@ -991,16 +998,27 @@ mod tests {
         }
         // A placeholder cannot change the host: its value is percent-encoded.
         assert!(p.url("https://qtsp.example/{x}", &[("x", "@evil.example/")]).unwrap().starts_with("https://qtsp.example/%40evil.example%2F"));
-        assert!(Provider::from_description("x", &json!({"base": "https://a.example"})).unwrap_err().contains("meta.sign"));
+        assert!(Provider::from_description("x", &json!({"base": "https://a.example"}), true).unwrap_err().contains("meta.sign"));
         let mut no_authorize = described("https://qtsp.example/a");
         no_authorize["meta"]["sign"].as_object_mut().unwrap().remove("authorize");
-        assert!(Provider::from_description("x", &no_authorize).unwrap_err().contains("authorize"));
+        assert!(Provider::from_description("x", &no_authorize, true).unwrap_err().contains("authorize"));
+    }
+
+    #[test]
+    fn an_http_base_is_refused_unless_the_operator_allows_private_addresses() {
+        let mut d = described("http://qtsp.test/csc/v2/oauth2/authorize");
+        d["base"] = json!("http://qtsp.test/csc/v2");
+        d["allowed_hosts"] = json!([]);
+        d["meta"]["sign"]["authorize"] = json!("http://qtsp.test/csc/v2/authorize");
+        assert_eq!(Provider::from_description("qtsp", &d, false).unwrap_err(), "the connection's base is not an https address");
+        let p = Provider::from_description("qtsp", &d, true).expect("http allowed with private addresses");
+        assert!(p.url("http://qtsp.test/csc/v2/authorize", &[]).is_ok());
     }
 
     #[test]
     fn placeholders_are_percent_encoded() {
         assert_eq!(percent("a b&c=d/é~"), "a%20b%26c%3Dd%2F%C3%A9~");
-        let p = Provider::from_description("qtsp", &described("https://qtsp.example/a?client_id={client_id}")).unwrap();
+        let p = Provider::from_description("qtsp", &described("https://qtsp.example/a?client_id={client_id}"), false).unwrap();
         assert_eq!(p.url("https://qtsp.example/a?client_id={client_id}", &[("client_id", "c 1&x")]).unwrap(), "https://qtsp.example/a?client_id=c%201%26x");
     }
 
