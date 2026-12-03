@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.0
+
+Needs the platform with `Kernel::convert_to_pdf` (S11-P1) and the agent rule for actions that make something leave later
+(N12). Package `sign` 0.3.8 (new fields, `signing_link.return_url`, four payment events among the trail's options); new package
+`sign_payments` 0.1.0 and its connector app `sign-payments` (`requires: {sign: ">=0.8", payments: ">=0.3"}`). Interface rebuilt
+(`ui/dist`).
+
+- **Payment at signing** (S11-G8). With the Payments app and Sign's Payments connector, a request collects `payment_amount` from the signer of `payment_role` through a payment account that holds a payment until captured: authorised before they sign (`POST /signing/{token}/payment`), taken when everyone has signed, released when the request is declined, voided or expires, asked again when the authorisation lapses; every movement read back from Payments, each event taken once.
+- **Office sources** (S11-G3-office). A Word, Excel or PowerPoint file (by name and first bytes) is made a PDF by the server's PDF service at upkeep, outside any transaction; a draft changed meanwhile keeps the person's file; with no PDF service the draft stays and its sender is told why.
+- **Text in any script** (sign-font). A field value the standard fonts cannot show is printed by the PDF service as a one-line PDF placed in its box; refused on a server without one, never stamped as `?`.
+- **Certificates without an e-mail address** (sign-matcher). A signer's `identity_number` matches the certificate's subject serial number.
+- **Back to the app that opened the page** (sign-return-url). `signing_link` takes `return_url`, an https address of this workspace; the page goes there after signing or declining.
+- **The fallback page's language and brand** (S4-S1-lang). It takes the platform's `x-ferrum-language` (direction included) and the address's brand.
+- **Time stamps** (sign-L1, sign-L2). A seal goes without a time stamp only when the authority is unreachable a day after the last signature, and the certificate and the trail say so; a digital signer is not charged a second signature when the authority is down.
+- **Provider connections are https** (sign-L4), unless the operator allows private addresses.
+- **Preparing a digital signature is limited** (sign-L6): five revisions per signer in a quarter hour.
+- **Bulk send** (sign-agent-external): starting one is classed as something that leaves later (an agent asks a person first).
+
 ## 0.7.0
 
 Needs the same platform as 0.6.2. Package `sign` 0.3.7 (new fields on SignRequest and its signers, a Provider check and a

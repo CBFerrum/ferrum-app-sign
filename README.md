@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.7.0-4f46e5?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.0-4f46e5?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 [![CI](https://github.com/CBFerrum/ferrum-app-sign/actions/workflows/ci.yml/badge.svg)](https://github.com/CBFerrum/ferrum-app-sign/actions/workflows/ci.yml)
@@ -41,7 +41,7 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 
 | | |
 |---|---|
-| 📦 **Version** | 0.7.0 |
+| 📦 **Version** | 0.8.0 |
 | 🖥️ **Kind** | Its own interface at `/sign/` and a page for signers at `/sign/s/{workspace}/{token}`, with Ferrum's records screens for the rest |
 | ➕ **What it adds** | 7 entities in one package, 2 roles, 3 reports, a launcher app, a Create menu entry, one message template, 4 events other apps can follow, an assistant |
 | 🧱 **Depends on** | The platform's `core` package. Nothing else is required |
@@ -317,7 +317,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 | Word and Office files as the source | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Several documents in one request | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | In-person signing | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Payments collected at signing | ❌ | ✅ | ✅ | ❌ | 🟡 | ❌ |
+| Payments collected at signing | ✅ ⁶ | ✅ | ✅ | ❌ | 🟡 | ❌ |
 | Branding and editable email wording | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Webhooks and embedded signing | ✅ ³ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Sign from any business record, result returned to it | ✅ | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 |
@@ -333,6 +333,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 ³ Sign records and their events are in the REST and MCP APIs and in the outbox, so webhooks and automations work. The signing page may be framed on the sites a Sign Manager allows (Allow Embedding), and it tells the framing site when the signer is done.
 ⁴ Through a remote signing service (Cloud Signature Consortium API v2) the workspace connects, with the trust anchors it sets; the level is the anchor's. Revocation is not checked. No service is bundled.
 ⁵ A typed signature or initials show in any script (drawn by the signer's browser, the text kept); field values in other scripts are printed by the server's PDF service, with the fonts it has.
+⁶ With the Payments app and Sign's Payments connector (`sign_payments`), through a payment account that can hold a payment until it is captured. Refunds are made in Payments.
 
 ### 🏆 Where Sign stands out
 
@@ -346,7 +347,6 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 
 - 📜 Aadhaar eSign, and trust services bundled ready to use (Sign connects to the one a workspace chooses).
 - 🪪 ID document checks and a shipped text-message provider.
-- 🧑‍🤝‍🧑 Payments at signing.
 - 🎨 Wording per template (it is per workspace today).
 - 🧾 Certificate revocation checks (OCSP, CRL) for digital signatures.
 - 📱 Native mobile apps.
@@ -358,6 +358,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 
 ### ✅ Recently shipped
 
+- [x] **0.8.0** A payment collected at signing (with the Payments app and Sign's Payments connector): authorised by the payer before they sign, taken when everyone has signed, released otherwise; Word, Excel and PowerPoint files as the source, made PDFs by the server's PDF service; field values in any script printed by the PDF service; a certificate without an e-mail address matched by the identity number the sender gave; the app that opened a signer's page gets them back (`return_url`); the fallback signing page in the visitor's language and the address's brand; a seal or a digital signature without a time stamp only when the authority cannot be reached, and said so; https only for signing and identity connections; preparing a digital signature limited per signer.
 - [x] **0.7.0** Advanced and Qualified signatures through a remote signing service (a person's choice for an agent), each signer with their own certificate; signers confirmed by an identity provider; a typed signature in any script; a seal without a time stamp only when the authority cannot be reached for a day after the last signature (said on the certificate and in the trail).
 - [x] **0.6.1** Security fixes to the digital seal: a seal key given with Set Seal no longer reaches the audit trail; a seal certificate out of its dates or not issued for signing is refused; PAdES baseline signed attributes; an attachment only after the signer's one-time code. **Upgrade note:** a seal key given with Set Seal before this release was recorded in the audit trail: replace the key and certificate.
 - [x] **0.6.0** Dropdown, choice-box, number and attachment fields; several documents in one request; the workspace's wording as message templates, brand and its own consent sentence; a digital seal (PAdES, no later change allowed) on every finished document with the audit trail inside it and an optional time stamp; bulk send; embedding on allowed sites.
@@ -399,7 +400,6 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 - [ ] Print-sign-upload.
 - [ ] Signed webhooks per event.
 - [ ] Wording per template.
-- [ ] Payments collected at signing through the Commerce payment connector.
 - [ ] Reminders by text and a warning to the sender before a request expires.
 - [ ] More reports: signer turnaround, expiring soon, template use.
 - [ ] Template folders, sharing and usage counts.
