@@ -394,7 +394,7 @@
         effect: transactional_action
         returns: {type: object, properties: {status: {type: string, const: Sending}, rows: {type: integer}}}
         completion: "Sending has started: each recipient gets their own request within minutes, a few every minute"
-        agent: {money: false, destructive: false, decides: true}
+        agent: {money: false, destructive: false, decides: false, external: true}
     - name: stop
       label: Stop
       permission: write
