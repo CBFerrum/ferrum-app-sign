@@ -374,8 +374,6 @@ pub(crate) struct Submission {
     pub(crate) signature: Option<Ink>,
     pub(crate) initials: Option<Ink>,
     pub(crate) values: Vec<(Uuid, String)>,
-    /// Drawings of values the standard fonts cannot show, by field: stamped instead of the text (SGN-14).
-    pub(crate) images: Vec<(Uuid, String)>,
     /// How they signed, for the trail, when not drawn or typed on the page (a digital signature).
     pub(crate) method: Option<String>,
 }
@@ -392,12 +390,10 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
         Some(Value::Object(m)) => m,
         Some(_) => return Err(Error::field("values", "must be an object of field id → value")),
     };
-    let images = match body.get("images") {
-        None | Some(Value::Null) => &empty,
-        Some(Value::Object(m)) => m,
-        Some(_) => return Err(Error::field("images", "must be an object of field id → PNG data URL")),
-    };
-    let mut drawings = Vec::new();
+    // Only the signer's own mark may be drawn by their browser; a field's value is stamped as typed.
+    if body.get("images").is_some_and(|v| !v.is_null()) {
+        return Err(Error::field("images", "a field's value is stamped as typed; only your signature and initials may be drawn"));
+    }
     for key in values.keys() {
         let entry = mine.iter().find(|f| s(f, "id") == Some(key.as_str()));
         if !entry.is_some_and(|f| matches!(s(f, "field_type"), Some("Text" | "Checkbox" | "Dropdown" | "Radio" | "Number" | "Attachment"))) {
@@ -531,27 +527,13 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
                 }
             }),
         };
-        // A value the fonts cannot show is stamped as the browser drew it; a drawing of text they show is ignored.
-        if let (Some(v), Some(url)) = (&value, images.get(fid.to_string().as_str())) {
-            match (url.as_str(), matches!(s(f, "field_type"), Some("Name" | "Text" | "Dropdown"))) {
-                (Some(url), true) if !pdf::shows(v) => match signature::png_bytes(url).and_then(|b| signature::decode(&b)) {
-                    Ok(_) => drawings.push((fid, url.to_string())),
-                    Err(m) => errors.push(at(&m)),
-                },
-                (Some(_), true) => {}
-                _ => errors.push(at("takes a drawing only of its text, as a PNG data URL")),
-            }
-        }
         match value {
             Some(v) => out.push((fid, v)),
             None if required && s(f, "field_type") == Some("Text") => errors.push(at("is required")),
             None => {}
         }
     }
-    if let Some(key) = images.keys().find(|k| !mine.iter().any(|f| s(f, "id") == Some(k.as_str()))) {
-        errors.push(FieldError::new(format!("images.{key}"), "is not one of your fields"));
-    }
-    if errors.is_empty() { Ok(Submission { signature, initials, values: out, images: drawings, method: None }) } else { Err(Error::Validation(errors)) }
+    if errors.is_empty() { Ok(Submission { signature, initials, values: out, method: None }) } else { Err(Error::Validation(errors)) }
 }
 
 /// A Number field's value: a decimal with at most the field's places, within its bounds, as text without trailing zeros.
@@ -661,13 +643,11 @@ pub(crate) async fn apply_signature(k: &Kernel, sys: &Ctx, tx: &mut Tx, o: &Open
     for (fid, v) in &plan.values {
         k.set_child_values_tx(sys, tx, "SignRequest", "fields", *fid, obj(json!({"value": v}))).await?;
     }
-    for (fid, url) in &plan.images {
-        k.set_child_values_tx(sys, tx, "SignRequest", "fields", *fid, obj(json!({"value_image": url}))).await?;
-    }
     let actor = s(&o.signer, "email").unwrap_or_default().to_string();
     let method = match (&plan.method, &plan.signature) {
         (Some(m), _) => m.as_str(),
         (None, Some(Ink::Drawn(_))) => "signature drawn",
+        (None, Some(Ink::Rendered(..))) => "signature typed, drawn by the signer's browser",
         _ => "signature typed",
     };
     let method = match s(&o.signer, "hosted_by") {
@@ -877,10 +857,19 @@ pub async fn reassign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw
                 &sys,
                 &mut tx,
                 sid,
+                // A provider step under way belongs to the person before: its revision, certificate and identity go, and a new
+                // nonce makes its state count no more.
                 json!({"name": name, "email": email, "status": "Sent", "sent_at": ts(now()), "viewed_at": null, "failed_attempts": 0, "locked_until": null,
-                       "identity_verified_at": null, "identity_channel": null, "reassigned_from": format!("{was}: {reason}")}),
+                       "identity_verified_at": null, "identity_channel": null, "reassigned_from": format!("{was}: {reason}"),
+                       "pending_file": null, "pending_digest": null, "pending_until": null, "pending_base": null,
+                       "certificate_subject": null, "certificate_issuer": null, "certificate_serial": null, "certificate_chain": null,
+                       "provider_subject": null, "provider_reference": null, "assurance": null,
+                       "provider_nonce": hex::encode(rand::random::<[u8; 16]>())}),
             )
             .await?;
+            if let Some(file) = s(&o.signer, "pending_file").and_then(|v| v.parse::<Uuid>().ok()) {
+                let _ = k.delete_file(&sys, file).await;
+            }
             let after = k.get_tx(&sys, &mut tx, "SignRequest", doc_id(&o.request)?, false).await?;
             let signer = rows(&after, "signers").into_iter().find(|r| id(r, "id") == Some(sid)).ok_or_else(not_found)?;
             event::record(

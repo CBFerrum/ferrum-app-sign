@@ -121,7 +121,9 @@ connections:
           identify: "https://qtsp.invalid/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope=service&state={state}&code_challenge={challenge}&code_challenge_method=S256"
           authorize: "https://qtsp.invalid/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope=credential&credentialID={credential}&numSignatures=1&hash={hash}&hashAlgorithmOID=2.16.840.1.101.3.4.2.1&state={state}&code_challenge={challenge}&code_challenge_method=S256"
           client_id: set-by-the-workspace
-          assurance: qualified
+          # Required before the connection signs: the certificates the signers' chains must end at (PEM), each marked
+          # qualified or not; the level Sign records comes from the anchor a chain ends at. Revocation is not checked.
+          trust_anchors: []
           placeholder_bytes: 24576
       operations:
         token:
@@ -177,7 +179,8 @@ connections:
           method: GET
           path: /userinfo
           headers: {authorization: "Bearer {{ inputs.access_token }}"}
-          result: {subject: /name, reference: /sub}
+          # Sign matches the verified email (or phone) with the signer the link belongs to: one of them is required.
+          result: {subject: /name, reference: /sub, email: /email, email_verified: /email_verified, phone: /phone_number, phone_verified: /phone_number_verified}
           inputs: [access_token]
           changes: false
 

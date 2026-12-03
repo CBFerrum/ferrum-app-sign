@@ -436,11 +436,8 @@ pub fn stamps(doc: &Doc, document_no: usize) -> std::result::Result<Vec<Stamp>, 
             // (the certificate lists it).
             Some("Radio") => value.is_some().then_some(Mark::Check),
             Some("Attachment") => None,
-            // A value the fonts cannot show is stamped as the signer's browser drew it (SGN-14).
-            _ => match (value, s(&f, "value_image")) {
-                (Some(_), Some(url)) => Some(Mark::Image(signature::decode(&signature::png_bytes(url)?)?)),
-                (v, _) => v.map(|v| Mark::Text(v.to_string())),
-            },
+            // A value is stamped as typed (a value the PDF's fonts cannot show waits for an embedded font).
+            _ => value.map(|v| Mark::Text(v.to_string())),
         };
         let mut rect = (coord(&f, "x"), coord(&f, "y"), coord(&f, "width"), coord(&f, "height"));
         if s(&f, "field_type") == Some("Radio") {
@@ -531,6 +528,7 @@ impl Certificate {
                         let method = match s(r, "certificate_subject") {
                             Some(subject) => format!("signed digitally, certificate {subject}, issued by {}", s(r, "certificate_issuer").unwrap_or("-")),
                             None if s(r, "signature_image").is_some() && s(r, "signature_text").is_none() => "signature drawn".into(),
+                            None if s(r, "signature_image").is_some() => "signature typed, drawn by the signer's browser".into(),
                             None => "signature typed".into(),
                         };
                         let code = if s(r, "access_code_hash").is_some() { " · access code verified" } else { "" };

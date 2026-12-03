@@ -147,27 +147,55 @@ impl SealKey {
 /// A self-signed certificate for `key`, good ten years, for signing and non-repudiation only.
 pub(crate) fn self_signed(key: &Key, workspace: &str) -> std::result::Result<Certificate, String> {
     let label: String = workspace.chars().filter(|c| c.is_alphanumeric() || *c == ' ').take(60).collect();
-    let name = Name::from_str(&format!("CN={} Sign seal", if label.trim().is_empty() { "Workspace" } else { label.trim() }))
+    issue(key, &format!("{} Sign seal", if label.trim().is_empty() { "Workspace" } else { label.trim() }), None, false, None)
+}
+
+/// A certificate for `key` named `common_name`: self-signed, or issued by `issuer` (its key and certificate); a certificate
+/// authority's (`ca`: may sign certificates) or one for signing documents, with an e-mail address as its alternative name.
+/// The workspace's own seal, and certificates for tests.
+pub(crate) fn issue(
+    key: &Key,
+    common_name: &str,
+    issuer: Option<(&Key, &Certificate)>,
+    ca: bool,
+    email: Option<&str>,
+) -> std::result::Result<Certificate, String> {
+    use x509_cert::ext::pkix::name::GeneralName;
+    use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
+    let name = Name::from_str(&format!("CN={}", common_name.replace([',', '+', '=', '\\', '"', '<', '>', ';'], " ")))
         .map_err(|e| format!("the certificate's name: {e}"))?;
-    let alg = AlgorithmIdentifierOwned { oid: key.algorithm(), parameters: None };
-    let usage = KeyUsage(KeyUsages::DigitalSignature | KeyUsages::NonRepudiation).to_der().map_err(|e| e.to_string())?;
-    let extension =
-        Extension { extn_id: ObjectIdentifier::new_unwrap("2.5.29.15"), critical: true, extn_value: OctetString::new(usage).map_err(|e| e.to_string())? };
+    let (signer, issuer_name) = match issuer {
+        Some((k, c)) => (k, c.tbs_certificate.subject.clone()),
+        None => (key, name.clone()),
+    };
+    let alg = AlgorithmIdentifierOwned { oid: signer.algorithm(), parameters: None };
+    let ext = |oid: &str, critical: bool, value: Vec<u8>| -> std::result::Result<Extension, String> {
+        Ok(Extension { extn_id: ObjectIdentifier::new_unwrap(oid), critical, extn_value: OctetString::new(value).map_err(|e| e.to_string())? })
+    };
+    let usage = if ca { KeyUsages::KeyCertSign | KeyUsages::CRLSign } else { KeyUsages::DigitalSignature | KeyUsages::NonRepudiation };
+    let mut extensions = vec![ext("2.5.29.15", true, KeyUsage(usage).to_der().map_err(|e| e.to_string())?)?];
+    if ca {
+        extensions.push(ext("2.5.29.19", true, BasicConstraints { ca: true, path_len_constraint: None }.to_der().map_err(|e| e.to_string())?)?);
+    }
+    if let Some(email) = email {
+        let alt = SubjectAltName(vec![GeneralName::Rfc822Name(x509_cert::der::asn1::Ia5String::new(email).map_err(|e| e.to_string())?)]);
+        extensions.push(ext("2.5.29.17", false, alt.to_der().map_err(|e| e.to_string())?)?);
+    }
     let mut serial: [u8; 16] = rand::random();
     serial[0] = (serial[0] & 0x7f) | 0x01;
     let tbs = x509_cert::TbsCertificate {
         version: x509_cert::certificate::Version::V3,
         serial_number: SerialNumber::new(&serial).map_err(|e| e.to_string())?,
         signature: alg.clone(),
-        issuer: name.clone(),
+        issuer: issuer_name,
         validity: Validity::from_now(std::time::Duration::from_secs(10 * 365 * 24 * 3600)).map_err(|e| e.to_string())?,
         subject: name,
         subject_public_key_info: key.spki()?,
         issuer_unique_id: None,
         subject_unique_id: None,
-        extensions: Some(vec![extension]),
+        extensions: Some(extensions),
     };
-    let signature = key.sign(&tbs.to_der().map_err(|e| e.to_string())?);
+    let signature = signer.sign(&tbs.to_der().map_err(|e| e.to_string())?);
     Ok(Certificate { tbs_certificate: tbs, signature_algorithm: alg, signature: BitString::from_bytes(&signature).map_err(|e| e.to_string())? })
 }
 

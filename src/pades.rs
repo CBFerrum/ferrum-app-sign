@@ -468,6 +468,26 @@ pub fn check(pdf: &[u8]) -> Option<Checked> {
     Some(check_cms(cms, &pdf[..b], &pdf[c..]))
 }
 
+/// Every signature of `pdf`, oldest first, each checked over the revision it closes (the file up to the end of its
+/// ByteRange).
+pub fn each(pdf: &[u8]) -> Vec<Checked> {
+    let mut ends: Vec<usize> = Vec::new();
+    let mut at = 0;
+    while let Some(i) = pdf[at..].windows(10).position(|w| w == b"/ByteRange").map(|i| at + i) {
+        at = i + 10;
+        let Some(open) = pdf[at..].iter().position(|b| *b == b'[').map(|p| at + p) else { break };
+        let Some(close) = pdf[open..].iter().position(|b| *b == b']').map(|p| open + p) else { break };
+        let nums: Vec<usize> = std::str::from_utf8(&pdf[open + 1..close]).unwrap_or_default().split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        if let [0, _, c, d] = nums[..] {
+            if let Some(end) = c.checked_add(d).filter(|e| *e <= pdf.len() && !ends.contains(e)) {
+                ends.push(end);
+            }
+        }
+    }
+    ends.sort_unstable();
+    ends.into_iter().filter_map(|end| check(&pdf[..end])).collect()
+}
+
 /// The leading DER element of `bytes` (the rest being padding).
 fn trim_der(bytes: &[u8]) -> Option<&[u8]> {
     let first = *bytes.get(1)?;

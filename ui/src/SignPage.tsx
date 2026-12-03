@@ -1128,7 +1128,7 @@ export function AboutDialog({ open, onClose, provider }: { open: boolean; onClos
     return (
       <Dialog open={open} onClose={onClose} title={tr("What kind of signature this is")} footer={<Button variant="primary" onClick={onClose}>{tr("Got it")}</Button>}>
         <div className="stack sg-about" style={{ gap: 10 }}>
-          <p>{tr("This is a digital signature made with your own certificate through {name}: you approve it there, and a PDF reader can check it. Whether it is an advanced or a qualified electronic signature depends on that trust service. Sign records each step and seals the certificate of completion.", { name: provider.name ?? "" })}</p>
+          <p>{tr("This is a digital signature made with your own certificate through {name}: you approve it there, and a PDF reader can check it. Sign checks that the certificate is yours (your e-mail address) and that it comes from an authority the sender's workspace trusts; whether that authority is a qualified one decides if the signature is advanced or qualified. Sign does not check whether a certificate was revoked. Sign records each step and seals the certificate of completion.", { name: provider.name ?? "" })}</p>
         </div>
       </Dialog>
     );

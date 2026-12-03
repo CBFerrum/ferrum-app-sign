@@ -19,7 +19,7 @@
 ### Send a PDF for signature, follow it, and keep a sealed copy with its evidence.
 
 > [!IMPORTANT]
-> By default Sign is a **simple electronic signature** with an audit trail: a person agrees and signs on a secure link, and Sign records who, when, from where and what; the finished PDF carries the workspace's digital seal (PAdES), which proves the file was not changed, not who signed it. A request set to **Advanced** or **Qualified** is signed by each signer with their own certificate through a remote signing service the workspace connects (Cloud Signature Consortium API), and a signer can be confirmed by an identity provider (OpenID Connect). Which level a signature has depends on that service and on your law: the signing page and the certificate say which was used.
+> By default Sign is a **simple electronic signature** with an audit trail: a person agrees and signs on a secure link, and Sign records who, when, from where and what; the finished PDF carries the workspace's digital seal (PAdES), which proves the file was not changed, not who signed it. A request set to **Advanced** or **Qualified** is signed by each signer with their own certificate through a remote signing service the workspace connects (Cloud Signature Consortium API), and a signer can be confirmed by an identity provider (OpenID Connect). Sign matches each certificate with the signer's e-mail address and checks that it chains to a trust anchor the workspace set for that service; the anchor decides whether a signature is recorded as advanced or qualified. **Sign does not check whether a certificate was revoked.** Whether a signature is enough for a document is for your law: the signing page and the certificate say which level was used.
 
 Ferrum Sign is for teams that send contracts, offers, forms and approvals to be signed and want to do it from their own server instead of paying per envelope. It replaces DocuSign, Adobe Acrobat Sign, Dropbox Sign and Zoho Sign for the common case, an electronic signature with a strong audit trail, and it links every request to the record it is about.
 
@@ -156,7 +156,7 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 - **A hash-chained audit trail.** Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned and Not Needed. Each event is chained to the previous one by SHA-256, is read-only for everyone (a database trigger refuses updates), and the signer's address is kept only as a salted hash.
 - **Public verification.** A public endpoint checks a presented PDF: it answers whether it is exactly a document sealed here whose stored copy still matches, with its request number and signers.
 - **Evidence is kept.** The original belongs to its first Sent event and the sealed PDF to its Completed event. Only an administrator can delete them, and a personal-data erasure keeps them, because they are the evidence of a signature.
-- **Text in any script.** Stamped text uses the PDF standard fonts where they can show it; a typed signature or a value in another script is stamped as the signer's browser drew it, and the text itself is kept (on the signer, the field and the trail). The certificate page itself is in the standard fonts.
+- **A typed signature in any script.** Stamped text uses the PDF standard fonts; a typed signature or initials the fonts cannot show is stamped as the signer's browser drew it, and the text itself is kept (on the signer and the trail; the certificate says the mark was drawn by the signer's browser). Field values are always stamped as typed: other scripts print as `?` until Sign embeds a font.
 
 ### ✉️ Notices and reminders
 
@@ -323,7 +323,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 | Sign from any business record, result returned to it | ✅ | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 |
 | Reports on status, turnaround and pending signers | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | Native mobile apps | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Typed signatures and text in any script | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Typed signatures and text in any script | 🟡 ⁵ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Self-hosted | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Open source | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | No per-envelope or per-seat fee | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
@@ -331,7 +331,8 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 ¹ The option is built; it needs the platform's text-message channel, which depends on a provider you set up.
 ² The invitation, reminder, withdrawal and signed-copy mails are message templates the workspace edits; the brand and the consent sentence are Sign Settings.
 ³ Sign records and their events are in the REST and MCP APIs and in the outbox, so webhooks and automations work. The signing page may be framed on the sites a Sign Manager allows (Allow Embedding), and it tells the framing site when the signer is done.
-⁴ Through a remote signing service (Cloud Signature Consortium API v2) the workspace connects; the level is the service's. No service is bundled.
+⁴ Through a remote signing service (Cloud Signature Consortium API v2) the workspace connects, with the trust anchors it sets; the level is the anchor's. Revocation is not checked. No service is bundled.
+⁵ A typed signature or initials show in any script (drawn by the signer's browser, the text kept). Field values in other scripts print as `?` until Sign embeds a font.
 
 ### 🏆 Where Sign stands out
 
@@ -348,6 +349,8 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 - 📎 Word and Office files as the source.
 - 🧑‍🤝‍🧑 Payments at signing.
 - 🎨 Wording per template (it is per workspace today).
+- 🔤 Field values in scripts the PDF's standard fonts cannot show (they print as `?` until Sign embeds a font; a typed signature in any script is drawn by the signer's browser).
+- 🧾 Certificate revocation checks (OCSP, CRL) for digital signatures.
 - 📱 Native mobile apps.
 
 > [!NOTE]
@@ -357,7 +360,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 
 ### ✅ Recently shipped
 
-- [x] **0.7.0** Advanced and Qualified signatures through a remote signing service (a person's choice for an agent), each signer with their own certificate; signers confirmed by an identity provider; typed text in any script; a seal without a time stamp when the authority stays out of reach for a day.
+- [x] **0.7.0** Advanced and Qualified signatures through a remote signing service (a person's choice for an agent), each signer with their own certificate; signers confirmed by an identity provider; a typed signature in any script; a seal without a time stamp when the authority stays out of reach for a day.
 - [x] **0.6.1** Security fixes to the digital seal: a seal key given with Set Seal no longer reaches the audit trail; a seal certificate out of its dates or not issued for signing is refused; PAdES baseline signed attributes; an attachment only after the signer's one-time code. **Upgrade note:** a seal key given with Set Seal before this release was recorded in the audit trail: replace the key and certificate.
 - [x] **0.6.0** Dropdown, choice-box, number and attachment fields; several documents in one request; the workspace's wording as message templates, brand and its own consent sentence; a digital seal (PAdES, no later change allowed) on every finished document with the audit trail inside it and an optional time stamp; bulk send; embedding on allowed sites.
 - [x] **0.5.3** A workspace that already holds a Completed request without its seal still upgrades; upkeep seals it. A signed-in customer opens a signing link like anyone.

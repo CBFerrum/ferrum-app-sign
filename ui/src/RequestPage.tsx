@@ -263,7 +263,7 @@ export function RequestView({ request: r }: { request: SignRequest }) {
             {placed(tr("Sign makes an {p1}. Each signer's agreement is recorded with the time and their browser, the finished PDF is sealed with a page listing the steps, and the fingerprints (SHA-256) of the files and a chain of the trail's entries let anyone see whether something changed afterwards."), { p1: <strong>{tr("electronic signature with an audit trail")}</strong> })}
           </p>
           {r.signature_level === "Advanced" || r.signature_level === "Qualified" ? (
-            <p>{tr("This request is {level}: each signer signs with their own certificate through {name}, and a PDF reader can check each signature. Whether it counts as advanced or qualified depends on that trust service.", { level: isolate(r.signature_level), name: r.signing_provider ?? "" })}</p>
+            <p>{tr("This request is {level}: each signer signs with their own certificate through {name}, and a PDF reader can check each signature. Sign checks that each certificate names the signer's e-mail address and comes from a trust anchor of that connection; the anchor decides whether it is advanced or qualified. Revocation is not checked.", { level: isolate(r.signature_level), name: r.signing_provider ?? "" })}</p>
           ) : (
             <>
               <p>

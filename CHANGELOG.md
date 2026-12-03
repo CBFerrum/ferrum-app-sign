@@ -11,13 +11,19 @@ feature. Interface rebuilt (`ui/dist`).
   connection (Cloud Signature Consortium API v2). Each signer, in order, first confirms who they are with the service (their
   certificate is recorded), then approves the signature of their own revision of the document: Sign prepares the revision, the
   service signs its hash, Sign checks the signature with the signer's certificate and the whole file with it before the revision
-  becomes the working document. A late, repeated or stale return applies nothing. The finished document stays as signed; the
+  becomes the working document. A late, repeated or stale return applies nothing; so does one whose revision was prepared before
+  another signer's signature became the working document (signers of one order may sign at once). Who signs is matched with the
+  person the link was sent to (the certificate's or the provider's verified e-mail address, or phone), and the certificate must
+  chain to a trust anchor set on the connection (`meta.sign.trust_anchors`, each marked qualified or not), in its dates, issued
+  for signing, RSA of at least 2048 bits; the level recorded is the anchor's. Revocation is not checked. A reassignment cancels a
+  provider step under way. New direct dependency `rustls-webpki` (path validation; already in the platform's lock). The finished document stays as signed; the
   certificate of completion is a separate file under the workspace's seal.
 - **Identity through a provider.** A signer whose check is Provider is confirmed by an OpenID Connect provider before they sign;
   the provider's name, level and the person it named are on the trail and the certificate. Refusals by a provider count towards
   the signer's lockout, as wrong codes do.
-- **Text in any script.** A typed signature or a value the PDF's standard fonts cannot show is stamped as the signer's browser drew
-  it, and the text is kept.
+- **A typed signature in any script.** A typed signature or initials the PDF's standard fonts cannot show is stamped as the
+  signer's browser drew it, the text kept, and the certificate says so. Field values are stamped as typed (other scripts print as
+  `?` until Sign embeds a font).
 - **What kind of signature this is, said again.** The signer's and the sender's explanation no longer says the PDF carries no
   certificate (the workspace's seal has been there since 0.6.0), and an Advanced or Qualified request says the signature is the
   signer's own, made through the trust service.

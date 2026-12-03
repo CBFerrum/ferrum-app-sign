@@ -276,14 +276,12 @@ export interface SignBody {
   signature?: Mark | { text: string; image: string };
   initials?: Mark | { text: string; image: string };
   values: Record<string, string | boolean>;
-  /** Drawings of values the PDF's standard fonts cannot show, by field id. */
-  images?: Record<string, string>;
 }
 
 const WIN_ANSI_EXTRA = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸȘșȚț";
 
 /** Whether the PDF's standard fonts show every character of `text` (WinAnsi; Latin Extended-A as its base letters), as the
- *  server decides it (`pdf::shows`). Other scripts are drawn by the browser and stamped as images. */
+ *  server decides it (`pdf::shows`). A typed mark in other scripts is drawn by the browser and stamped as an image. */
 export function fontShows(text: string): boolean {
   for (const ch of text) {
     const c = ch.codePointAt(0) ?? 0;
@@ -297,19 +295,15 @@ export function fontShows(text: string): boolean {
 /** Draws text as a PNG data URL (typed marks in italic ink); null when it cannot. */
 export type Draw = (text: string, typed: boolean) => string | null;
 
-/** The body that signs. Checkboxes always go (true or false), text only when written. With `draw`, what the fonts cannot
- *  show (a typed mark, a name or text in another script) also goes as the browser draws it. */
+/** The body that signs. Checkboxes always go (true or false), text only when written. With `draw`, a typed mark the fonts
+ *  cannot show also goes as the browser draws it (the signer's own mark only: a field's value is stamped as typed). */
 export function signBody(fields: SigningField[], e: Entry, also: { name?: string | null; draw?: Draw } = {}): SignBody {
   const values: Record<string, string | boolean> = {};
-  const images: Record<string, string> = {};
   const picture = (text: string, typed: boolean) => (also.draw && text && !fontShows(text) ? also.draw(text, typed) : null);
   for (const f of fields) {
     const v = e.values[f.id];
     if (f.field_type === "Checkbox") values[f.id] = v === true;
     if (typeof v === "string" && v.trim() && ["Text", "Dropdown", "Radio", "Number", "Attachment"].includes(f.field_type)) values[f.id] = v.trim();
-    const shown = f.field_type === "Name" ? (also.name ?? "") : ["Text", "Dropdown"].includes(f.field_type) && typeof v === "string" ? v.trim() : "";
-    const p = picture(shown, false);
-    if (p) images[f.id] = p;
   }
   const mark = (m: Mark) => {
     const p = "text" in m ? picture(m.text, true) : null;
@@ -318,7 +312,6 @@ export function signBody(fields: SigningField[], e: Entry, also: { name?: string
   const body: SignBody = { consent: true, values };
   if (fields.some((f) => f.field_type === "Signature") && e.signature) body.signature = mark(e.signature);
   if (fields.some((f) => f.field_type === "Initials") && e.initials) body.initials = mark(e.initials);
-  if (Object.keys(images).length) body.images = images;
   return body;
 }
 

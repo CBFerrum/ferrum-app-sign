@@ -93,7 +93,7 @@ they signed or declined from), `user_agent`, `signature_image` / `signature_text
 `locked_until`, `submission_hash`. `verify_identity` (`As Request`, `None`, `Email Code`, `Text Code`, `Provider`), `delivery`
 (`Email`, `Link`, `In Person`), `attachments` (what they uploaded). With a provider: `assurance`, `provider_subject`,
 `provider_reference`, and for a digital signature `certificate_subject`, `certificate_issuer`, `certificate_serial`,
-`certificate_chain` (hidden), and while they approve it `pending_file`, `pending_digest`, `pending_until` (hidden).
+`certificate_chain` (hidden), and while they approve it `pending_file`, `pending_digest`, `pending_until`, `pending_base` (hidden); `provider_nonce` (hidden).
 
 **Sign Field** (`SignField`, also used by templates): `role` (the signer who fills it),
 `field_type` — `Signature`, `Initials`, `Date Signed` (the signing date, workspace time), `Name`
@@ -102,8 +102,8 @@ choice), `Number` (`min_value`, `max_value`, `decimals`), `Attachment` (`accept`
 `label`, `page` (from 1), `x`, `y` (points — 1/72 inch —
 from the **top-left corner of the page as displayed**), `width`, `height` (≥ 4 points), `required`
 (default true), and read-only `value` (what was filled: the text, `Yes`/`No`, the date, the name,
-`Drawn signature` or the typed signature) and `value_image` (hidden: the signer's browser's drawing of a value the
-standard fonts cannot show, stamped instead of the text). A field must name an existing role and lie inside its
+`Drawn signature` or the typed signature). A value is stamped as typed: characters the PDF's standard fonts cannot show
+print as `?` until Sign embeds a font (an open item); only the signer's own typed mark may arrive drawn by their browser. A field must name an existing role and lie inside its
 page: saving refuses anything else.
 
 Drafts can be edited and deleted. Once sent a request cannot change, except **corrections**: the
@@ -241,6 +241,15 @@ showing their name and the date), the service signs its hash, Sign checks the si
 RSA PKCS#1 v1.5, verified only) and the revision becomes the working document. A late, repeated or stale return changes
 nothing. The last signature completes the request: the sealed document is the working document as it is, and the
 certificate of completion is a separate PDF that the workspace seals.
+
+Who signs is matched with the person the link was sent to: the e-mail address in the signer's certificate (or, with an
+identity provider, the e-mail address or phone number it verified) must be the signer's; otherwise the step is refused,
+counts towards the lockout and is on the trail. The signing connection carries its `meta.sign.trust_anchors` (PEM, each
+marked `qualified` or not): a signer's chain must end at one, be in its dates, be issued for signing (key usage) and use
+RSA of at least 2048 bits or ECDSA. The level recorded is the anchor's (a Qualified request refuses a chain that does not
+end at a qualified anchor). **Revocation (OCSP, CRL) is not checked.** Signers of the same order may sign at once: a
+return whose revision was prepared before another signer's signature became the working document applies nothing, and
+the signer prepares again on the current document. A reassignment cancels a provider step under way.
 
 ## Mail
 

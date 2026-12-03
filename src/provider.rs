@@ -63,7 +63,10 @@ pub struct Provider {
     identify: String,
     authorize: Option<String>,
     client_id: String,
+    /// What an identity provider says of its check (a signing service's level comes from its trust anchors).
     pub assurance: Option<String>,
+    /// A signing service's trust anchors (DER), each marked qualified or not: a signer's chain must end at one.
+    anchors: Vec<(Vec<u8>, bool)>,
     /// Bytes reserved for the signature in the PDF.
     pub room: usize,
     /// `scheme://host` of the base, and of each allowed host (https).
@@ -86,12 +89,29 @@ impl Provider {
         for h in d.get("allowed_hosts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             hosts.push(format!("https://{}", h.trim().to_lowercase()));
         }
+        let mut anchors = Vec::new();
+        for a in m.get("trust_anchors").and_then(Value::as_array).into_iter().flatten() {
+            let pem = a.get("pem").and_then(Value::as_str).ok_or("meta.sign.trust_anchors: each anchor has a pem")?;
+            let qualified = a.get("qualified").and_then(Value::as_bool).unwrap_or(false);
+            for c in Certificate::load_pem_chain(pem.as_bytes()).map_err(|e| format!("meta.sign.trust_anchors: a certificate cannot be read ({e})"))? {
+                anchors.push((c.to_der().map_err(|e| e.to_string())?, qualified));
+            }
+        }
+        if role == "signing" && anchors.is_empty() {
+            return Err("meta.sign.trust_anchors is missing: a signing service needs the certificates its signers' chains end at".into());
+        }
+        // Who signs must be matched with the person the link was sent to: an identity provider says their e-mail or phone.
+        let claims = d.pointer("/operations/userinfo/result").and_then(Value::as_object);
+        if role == "identity" && !claims.is_some_and(|c| c.contains_key("email") || c.contains_key("phone")) {
+            return Err("the identity provider's userinfo gives neither an e-mail address nor a phone number, so Sign cannot match it with the signer".into());
+        }
         let p = Provider {
             name: name.to_string(),
             identify: text("identify").ok_or("meta.sign.identify is missing")?,
             authorize: text("authorize"),
             client_id: text("client_id").ok_or("meta.sign.client_id is missing")?,
             assurance: text("assurance"),
+            anchors,
             room: m.get("placeholder_bytes").and_then(Value::as_u64).map_or(24576, |n| n.clamp(8192, 65536) as usize),
             role,
             returns,
@@ -115,6 +135,112 @@ impl Provider {
             _ => Err(Error::invalid(format!("the connection {} would send the signer to a host that is not its own", self.name))),
         }
     }
+
+    /// Whether the signer's chain ends at one of the connection's trust anchors at `at` (issuers' signatures, dates, CA
+    /// constraints, RSA of at least 2048 bits), its certificate issued for signing: the anchor's qualified mark, or why not.
+    /// Revocation is not checked.
+    pub fn verify_chain(&self, chain: &[Certificate], at: std::time::Duration) -> std::result::Result<bool, String> {
+        use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
+        let leaf = chain.first().ok_or("the service gave no certificate")?;
+        leaf_for_signing(leaf)?;
+        let ders = chain.iter().map(|c| c.to_der()).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let leaf_der = CertificateDer::from(ders[0].as_slice());
+        let end = webpki::EndEntityCert::try_from(&leaf_der).map_err(|e| format!("the signer's certificate cannot be read ({e:?})"))?;
+        let intermediates: Vec<CertificateDer<'_>> = ders[1..].iter().map(|d| CertificateDer::from(d.as_slice())).collect();
+        let anchor_ders: Vec<CertificateDer<'_>> = self.anchors.iter().map(|(d, _)| CertificateDer::from(d.as_slice())).collect();
+        let anchors = anchor_ders
+            .iter()
+            .map(webpki::anchor_from_trusted_cert)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| format!("a trust anchor of {} cannot be used ({e:?})", self.name))?;
+        let algorithms: &[&dyn SignatureVerificationAlgorithm] = &[
+            webpki::ring::ECDSA_P256_SHA256,
+            webpki::ring::ECDSA_P256_SHA384,
+            webpki::ring::ECDSA_P384_SHA256,
+            webpki::ring::ECDSA_P384_SHA384,
+            webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+            webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+            webpki::ring::RSA_PKCS1_2048_8192_SHA512,
+        ];
+        let path = end
+            .verify_for_usage(algorithms, &anchors, &intermediates, UnixTime::since_unix_epoch(at), AnyUse, None, None)
+            .map_err(|e| format!("the signer's certificate does not chain to a trust anchor of {} valid now ({e:?})", self.name))?;
+        let reached = path.anchor().subject_public_key_info.as_ref().to_vec();
+        Ok(anchors.iter().zip(&self.anchors).any(|(a, (_, qualified))| *qualified && a.subject_public_key_info.as_ref() == reached.as_slice()))
+    }
+}
+
+/// Any extended key usage a signing certificate carries is accepted (document-signing purposes vary); its key usage is
+/// checked in [`leaf_for_signing`].
+struct AnyUse;
+
+impl webpki::ExtendedKeyUsageValidator for AnyUse {
+    fn validate(&self, _: webpki::KeyPurposeIdIter<'_, '_>) -> std::result::Result<(), webpki::Error> {
+        Ok(())
+    }
+}
+
+/// The signer's certificate is issued for signing (key usage digital signature or non-repudiation), and an RSA key has at
+/// least 2048 bits.
+fn leaf_for_signing(leaf: &Certificate) -> std::result::Result<(), String> {
+    use x509_cert::ext::pkix::{KeyUsage, KeyUsages};
+    let usage = leaf
+        .tbs_certificate
+        .extensions
+        .iter()
+        .flatten()
+        .find(|e| e.extn_id.to_string() == "2.5.29.15")
+        .ok_or("the signer's certificate does not say it is for signing (no key usage)")?;
+    let flags = KeyUsage::from_der(usage.extn_value.as_bytes()).map_err(|e| format!("the signer's certificate's key usage cannot be read ({e})"))?;
+    if !flags.0.contains(KeyUsages::DigitalSignature) && !flags.0.contains(KeyUsages::NonRepudiation) {
+        return Err("the signer's certificate is not issued for signing".into());
+    }
+    let spki = &leaf.tbs_certificate.subject_public_key_info;
+    if spki.algorithm.oid.to_string() == "1.2.840.113549.1.1.1" {
+        use rsa::traits::PublicKeyParts;
+        let der = spki.to_der().map_err(|e| e.to_string())?;
+        let key = <rsa::RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&der).map_err(|_| "the signer's RSA key cannot be read")?;
+        if key.size() * 8 < 2048 {
+            return Err("the signer's RSA key is shorter than 2048 bits".into());
+        }
+    }
+    Ok(())
+}
+
+/// The e-mail address a certificate names: its alternative name (rfc822Name), else its subject's emailAddress.
+pub fn email_of(cert: &Certificate) -> Option<String> {
+    use x509_cert::ext::pkix::SubjectAltName;
+    use x509_cert::ext::pkix::name::GeneralName;
+    let alt = cert.tbs_certificate.extensions.iter().flatten().find(|e| e.extn_id.to_string() == "2.5.29.17");
+    if let Some(SubjectAltName(names)) = alt.and_then(|e| SubjectAltName::from_der(e.extn_value.as_bytes()).ok()) {
+        if let Some(GeneralName::Rfc822Name(m)) = names.iter().find(|n| matches!(n, GeneralName::Rfc822Name(_))) {
+            return Some(m.to_string());
+        }
+    }
+    attribute(cert, "1.2.840.113549.1.9.1")
+}
+
+/// A subject attribute's text (`2.5.4.3` the common name).
+fn attribute(cert: &Certificate, oid: &str) -> Option<String> {
+    cert.tbs_certificate
+        .subject
+        .0
+        .iter()
+        .flat_map(|rdn| rdn.0.iter())
+        .find(|a| a.oid.to_string() == oid)
+        .and_then(|a| String::from_utf8(a.value.value().to_vec()).ok())
+}
+
+/// Whether what a provider confirmed is the person the link was sent to: the same e-mail address (any case), or the
+/// same phone number where the signer has one.
+fn same_person(signer: &Doc, email: Option<&str>, phone: Option<&str>) -> bool {
+    let digits = |p: &str| p.chars().filter(char::is_ascii_digit).collect::<String>();
+    email.zip(s(signer, "email")).is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b.trim()))
+        || phone.zip(s(signer, "phone")).is_some_and(|(a, b)| !digits(a).is_empty() && digits(a) == digits(b))
+}
+
+fn since_epoch() -> std::time::Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
 }
 
 /// `scheme://host[:port]` of an address, in lower case: https, or http (only a base the platform allowed, as in tests).
@@ -144,21 +270,25 @@ pub async fn load(tx: &mut Tx, tenant: Uuid, name: &str) -> Result<Provider> {
 
 // ───────────────────────────── the round trip's state ─────────────────────────────
 
-fn state_mac(key: &[u8], tenant: Uuid, request: Uuid, signer: Uuid, phase: u8, exp: i64) -> Hmac<Sha256> {
+fn state_mac(key: &[u8], tenant: Uuid, request: Uuid, signer: Uuid, nonce: &str, phase: u8, exp: i64) -> Hmac<Sha256> {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
     m.update(STATE);
     for part in [tenant.as_bytes().as_slice(), request.as_bytes(), signer.as_bytes(), &[phase], &exp.to_be_bytes()] {
         m.update(part);
     }
+    // The signer row's nonce, changed by a reassignment: a step started before it no longer counts.
+    m.update(&(nonce.len() as u32).to_be_bytes());
+    m.update(nonce.as_bytes());
     m
 }
 
-/// `exp ‖ phase ‖ signer ‖ HMAC(…)[..16]`, base64url: which signer, which step, until when, under the workspace's key.
-pub fn state(key: &[u8], tenant: Uuid, request: Uuid, signer: Uuid, phase: u8, exp: i64) -> String {
+/// `exp ‖ phase ‖ signer ‖ HMAC(…)[..16]`, base64url: which signer (and which person on that row: its nonce), which step,
+/// until when, under the workspace's key.
+pub fn state(key: &[u8], tenant: Uuid, request: Uuid, signer: Uuid, nonce: &str, phase: u8, exp: i64) -> String {
     let mut raw = exp.to_be_bytes().to_vec();
     raw.push(phase);
     raw.extend_from_slice(signer.as_bytes());
-    raw.extend_from_slice(&state_mac(key, tenant, request, signer, phase, exp).finalize().into_bytes()[..16]);
+    raw.extend_from_slice(&state_mac(key, tenant, request, signer, nonce, phase, exp).finalize().into_bytes()[..16]);
     URL_SAFE_NO_PAD.encode(raw)
 }
 
@@ -168,9 +298,10 @@ pub fn read_state(state: &str) -> Option<(i64, u8, Uuid, Vec<u8>)> {
     Some((i64::from_be_bytes(raw[..8].try_into().ok()?), raw[8], Uuid::from_slice(&raw[9..25]).ok()?, raw[25..].to_vec()))
 }
 
-/// Whether `tag` is the workspace's for this signer, request, phase and end (compared in constant time).
-pub fn state_valid(key: &[u8], tenant: Uuid, request: Uuid, signer: Uuid, phase: u8, exp: i64, tag: &[u8]) -> bool {
-    tag.len() == 16 && state_mac(key, tenant, request, signer, phase, exp).verify_truncated_left(tag).is_ok()
+/// Whether `tag` is the workspace's for this signer (and nonce), request, phase and end (compared in constant time).
+#[allow(clippy::too_many_arguments)]
+pub fn state_valid(key: &[u8], tenant: Uuid, request: Uuid, signer: Uuid, nonce: &str, phase: u8, exp: i64, tag: &[u8]) -> bool {
+    tag.len() == 16 && state_mac(key, tenant, request, signer, nonce, phase, exp).verify_truncated_left(tag).is_ok()
 }
 
 /// The PKCE verifier of a state: derived, so nothing is stored.
@@ -207,6 +338,11 @@ pub fn parse_chain(v: &Value) -> std::result::Result<Vec<Certificate>, String> {
         return Err("the signer's certificate is not valid now".into());
     }
     Ok(chain)
+}
+
+/// The name the provider confirmed for a signer (their certificate's common name), else the name they were sent as.
+fn verified_name(signer: &Doc) -> String {
+    s(signer, "provider_subject").or(s(signer, "name")).unwrap_or_default().to_string()
 }
 
 /// The chain kept on a signer (PEM).
@@ -292,16 +428,24 @@ pub async fn start(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Res
         let name = connection_of(&o.request).ok_or_else(|| Error::invalid("the request names no provider"))?.to_string();
         let provider = load(&mut tx, sys.tenant, &name).await?;
         let out = Outbox::load(k, &sys, &mut tx).await?;
+        let nonce = match s(&o.signer, "provider_nonce") {
+            Some(n) => n.to_string(),
+            None => {
+                let n = hex::encode(rand::random::<[u8; 16]>());
+                set_signer(k, &sys, &mut tx, doc_id(&o.signer)?, json!({"provider_nonce": n})).await?;
+                n
+            }
+        };
         tx.commit().await?;
-        Ok((o.request, o.signer, o.key, provider, out.site_url("provider/return"), phase))
+        Ok((o.request, o.signer, o.key, provider, out.site_url("provider/return"), phase, nonce))
     })
     .await?;
-    let (request, signer, key, provider, redirect_uri, phase) = match opened {
+    let (request, signer, key, provider, redirect_uri, phase, nonce) = match opened {
         Gate::Open(v) => v,
         Gate::Gone(m, st) => return Ok(Reply::Gone(m, st)),
     };
     let (rid, sid) = (doc_id(&request)?, doc_id(&signer)?);
-    let state = state(&key, tenant, rid, sid, phase, now().timestamp() + MINUTES * 60);
+    let state = state(&key, tenant, rid, sid, &nonce, phase, now().timestamp() + MINUTES * 60);
     let challenge = challenge(&verifier(&key, &state));
     let mut vars = vec![("client_id", provider.client_id.clone()), ("redirect_uri", redirect_uri), ("state", state), ("challenge", challenge)];
     let template = if phase == 1 {
@@ -326,6 +470,8 @@ async fn prepare(k: &Kernel, tenant: Uuid, rid: Uuid, sid: Uuid, provider: &Prov
     tx.commit().await?;
     let signer = at_turn(&request, sid)?;
     let chain = chain_of(&signer)?;
+    // The certificate is checked again now: it may have expired since the signer confirmed who they are.
+    provider.verify_chain(&chain, since_epoch()).map_err(Error::invalid)?;
     let (working, sha) = working_of(k, tenant, &request).await?;
     let role = document::role_key(s(&signer, "role").unwrap_or_default());
     let field = rows(&request, "fields")
@@ -334,8 +480,13 @@ async fn prepare(k: &Kernel, tenant: Uuid, rid: Uuid, sid: Uuid, provider: &Prov
         .ok_or_else(|| Error::invalid("the request has no Signature field for you"))?;
     let rect = [document::coord(&field, "x"), document::coord(&field, "y"), document::coord(&field, "width"), document::coord(&field, "height")];
     let [Some(x), Some(y), Some(w), Some(h)] = rect else { return Err(Error::invalid("your Signature field has no box")) };
-    let name = s(&signer, "name").unwrap_or_default().to_string();
-    let lines = vec![format!("Signed digitally by {name}"), human(now())];
+    // The box shows who the trust service says signs, and the signer the link was sent to when the names differ.
+    let name = verified_name(&signer);
+    let mut lines = vec![format!("Signed digitally by {name}")];
+    if let Some(sent_to) = s(&signer, "name").filter(|n| !n.trim().eq_ignore_ascii_case(name.trim())) {
+        lines.push(format!("for {sent_to}"));
+    }
+    lines.push(human(now()));
     let (page, room) = (crate::int(&field, "page").max(1) as u32, provider.room);
     let placed = tokio::task::spawn_blocking(move || {
         pades::place(&working, &Place { certify: None, widget: Some((page, [x, y, w, h], lines)), room, name: &name }, now())
@@ -361,7 +512,8 @@ async fn prepare(k: &Kernel, tenant: Uuid, rid: Uuid, sid: Uuid, provider: &Prov
         }
         let old = s(&signer, "pending_file").and_then(|v| v.parse::<Uuid>().ok());
         let until = now() + chrono::Duration::minutes(MINUTES);
-        set_signer(k, &sys, &mut tx, sid, json!({"pending_file": file.to_string(), "pending_digest": digest, "pending_until": ts(until)})).await?;
+        set_signer(k, &sys, &mut tx, sid, json!({"pending_file": file.to_string(), "pending_digest": digest, "pending_until": ts(until), "pending_base": sha}))
+            .await?;
         tx.commit().await?;
         Ok(old)
     })
@@ -390,14 +542,15 @@ pub async fn back(k: &Kernel, tenant: Uuid, query: &Map<String, Value>, c: &Clie
     let sys = signing::system(k, tenant).await?;
     let mut tx = k.db.tenant_tx(tenant).await?;
     let table = child_table(&sys, "SignRequest", "signers")?;
-    let rid: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select parent_id from {table} where tenant_id = $1 and id = $2")))
-        .bind(tenant)
-        .bind(sid)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(not_found)?;
+    let (rid, nonce): (Uuid, Option<String>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("select parent_id, provider_nonce from {table} where tenant_id = $1 and id = $2")))
+            .bind(tenant)
+            .bind(sid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(not_found)?;
     let key = token::signing_key(k, &mut tx, tenant).await?;
-    if !(phase == 1 || phase == 2) || !state_valid(&key, tenant, rid, sid, phase, exp, &tag) {
+    if !(phase == 1 || phase == 2) || !state_valid(&key, tenant, rid, sid, nonce.as_deref().unwrap_or_default(), phase, exp, &tag) {
         return Err(not_found());
     }
     let request = k.get_tx(&sys, &mut tx, "SignRequest", rid, false).await?;
@@ -420,7 +573,8 @@ pub async fn back(k: &Kernel, tenant: Uuid, query: &Map<String, Value>, c: &Clie
     let code = match q("code") {
         Some(code) => code,
         None => {
-            refused(k, &sys, rid, sid, &provider, &q("error").unwrap_or_else(|| "no answer".into())).await?;
+            // The signer turned back at the provider (or it answered nothing): on the trail, not a failed attempt.
+            refused(k, &sys, rid, sid, &provider, &q("error").unwrap_or_else(|| "no answer".into()), false).await?;
             return Ok(to("refused"));
         }
     };
@@ -439,7 +593,7 @@ pub async fn back(k: &Kernel, tenant: Uuid, query: &Map<String, Value>, c: &Clie
         Err(Error::Unavailable(_) | Error::Retryable(_)) => Ok(to("later")),
         Err(Error::Conflict(_)) => Ok(to("expired")),
         Err(e) => {
-            refused(k, &sys, rid, sid, &provider, &e.to_string()).await?;
+            refused(k, &sys, rid, sid, &provider, &e.to_string(), true).await?;
             Ok(to("refused"))
         }
     }
@@ -466,27 +620,33 @@ async fn identified(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Prov
     let access = access_token(k, sys, provider, code, verifier, redirect_uri).await?;
     let secrets = [access.clone()];
     let mut values = json!({"identity_verified_at": ts(now()), "identity_channel": "provider"});
-    let (subject, reference, assurance) = if provider.role == "signing" {
+    // Who the provider confirmed, to be matched with the signer: an e-mail address, a phone number.
+    let (subject, reference, assurance, email, phone, qualified) = if provider.role == "signing" {
         let creds = call(k, sys, &provider.name, "credentials", json!({"access_token": access}), None, &secrets).await?;
         let credential = creds.get("credential").and_then(Value::as_str).ok_or_else(|| Error::invalid("the service named no signing credential"))?.to_string();
         let chain = parse_chain(creds.get("chain").unwrap_or(&Value::Null)).map_err(Error::invalid)?;
+        let qualified = provider.verify_chain(&chain, since_epoch()).map_err(Error::invalid)?;
         let leaf = &chain[0].tbs_certificate;
         let mut pem = String::new();
         for cert in &chain {
             pem.push_str(&cert.to_pem(x509_cert::der::pem::LineEnding::LF).map_err(|e| Error::internal(e.to_string()))?);
         }
-        let subject = leaf.subject.to_string();
-        values["certificate_subject"] = json!(crate::clean(&subject, 500));
+        values["certificate_subject"] = json!(crate::clean(&leaf.subject.to_string(), 500));
         values["certificate_issuer"] = json!(crate::clean(&leaf.issuer.to_string(), 500));
         values["certificate_serial"] = json!(hex::encode(leaf.serial_number.as_bytes()));
         values["certificate_chain"] = json!(pem);
-        (subject, credential, provider.assurance.clone())
+        let subject = attribute(&chain[0], "2.5.4.3").unwrap_or_else(|| leaf.subject.to_string());
+        let level = if qualified { "qualified" } else { "advanced" };
+        (subject, credential, Some(level.to_string()), email_of(&chain[0]), None, Some(qualified))
     } else {
         let who = call(k, sys, &provider.name, "userinfo", json!({"access_token": access}), None, &secrets).await?;
         let subject = who.get("subject").and_then(Value::as_str).ok_or_else(|| Error::invalid("the provider named nobody"))?.to_string();
         let reference = who.get("reference").and_then(Value::as_str).map_or_else(|| subject.clone(), str::to_string);
         let assurance = who.get("assurance").and_then(Value::as_str).map(str::to_string).or_else(|| provider.assurance.clone());
-        (subject, reference, assurance)
+        // Only what the provider says it verified.
+        let claim =
+            |name: &str, verified: &str| who.get(name).and_then(Value::as_str).filter(|_| who.get(verified) != Some(&Value::Bool(false))).map(str::to_string);
+        (subject, reference, assurance, claim("email", "email_verified"), claim("phone", "phone_verified"), None)
     };
     values["provider_subject"] = json!(crate::clean(&subject, 500));
     values["provider_reference"] = json!(crate::clean(&reference, 200));
@@ -495,6 +655,17 @@ async fn identified(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Prov
         let mut tx = k.db.tenant_tx(sys.tenant).await?;
         let request = crate::lock_request(k, sys, &mut tx, rid).await?;
         let signer = at_turn(&request, sid)?;
+        // The person the provider confirmed must be the one this link was sent to.
+        if !same_person(&signer, email.as_deref(), phone.as_deref()) {
+            let said = email.as_deref().or(phone.as_deref()).unwrap_or("no e-mail address or phone number");
+            return Err(Error::Forbidden(format!("{} confirmed {}, not the person this link was sent to", provider.name, crate::clean(said, 200))));
+        }
+        if s(&request, "signature_level") == Some("Qualified") && qualified == Some(false) {
+            return Err(Error::Forbidden(format!(
+                "this request asks for a qualified signature, and {} gave a certificate that is not a qualified one",
+                provider.name
+            )));
+        }
         let done =
             signer.get("identity_verified_at").is_some_and(|v| !v.is_null()) && s(&signer, "provider_reference") == values["provider_reference"].as_str();
         if !done {
@@ -526,6 +697,7 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
         return Err(Error::Conflict("the prepared signature expired: start again".into()));
     }
     let chain = chain_of(&signer)?;
+    provider.verify_chain(&chain, since_epoch()).map_err(Error::invalid)?;
     let algorithm = algorithm_of(&chain[0])?;
     let placed = document::bytes(k, sys.tenant, pending).await?;
     let attributes = pades::attributes(&placed, Hash::S256, &chain[0]).map_err(Error::invalid)?;
@@ -585,6 +757,11 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
         if s(&signer, "pending_digest") != Some(digest.as_str()) || time(&signer, "pending_until").is_none_or(|t| t <= now()) {
             return Err(Error::Conflict("the prepared signature is no longer current: start again".into()));
         }
+        // Another signer's signature may have become the working document since this revision was prepared from it: it
+        // would be dropped. Nothing is applied; the signer prepares again on the current document.
+        if s(&signer, "pending_base") != s(&request, "working_sha256").or(s(&request, "document_sha256")) {
+            return Err(Error::Conflict("the document changed while you were signing: start again".into()));
+        }
         let old = s(&request, "working_document").and_then(document::file_id);
         document::attach(&mut tx, sys.tenant, file, "SignRequest", rid).await?;
         k.set_values_tx(sys, &mut tx, "SignRequest", rid, crate::request::obj(json!({"working_document": format!("/files/{file}"), "working_sha256": sha})))
@@ -597,7 +774,7 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
             .filter(|f| document::role_key(s(f, "role").unwrap_or_default()) == role)
             .filter_map(|f| {
                 let v = match s(&f, "field_type") {
-                    Some("Signature") => format!("Signed digitally by {}", s(&signer, "name").unwrap_or_default()),
+                    Some("Signature") => format!("Signed digitally by {}", verified_name(&signer)),
                     Some("Name") => s(&signer, "name").unwrap_or_default().to_string(),
                     Some("Date Signed") => today.clone(),
                     _ => return None,
@@ -609,7 +786,6 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
             signature: Some(Ink::Typed(s(&signer, "name").unwrap_or_default().to_string())),
             initials: None,
             values,
-            images: Vec::new(),
             method: Some(format!(
                 "signed digitally through {} ({}, {})",
                 provider.name,
@@ -640,17 +816,19 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
 }
 
 /// A provider's refusal: in the trail, and a failed attempt towards the signer's lockout.
-async fn refused(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider, why: &str) -> Result<()> {
+async fn refused(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider, why: &str, count: bool) -> Result<()> {
     with_retry(|| async {
         let mut tx = k.db.tenant_tx(sys.tenant).await?;
         let request = crate::lock_request(k, sys, &mut tx, rid).await?;
         let Some(signer) = rows(&request, "signers").into_iter().find(|r| id(r, "id") == Some(sid)) else { return Ok(()) };
-        let failed = crate::int(&signer, "failed_attempts") + 1;
-        let mut values = json!({"failed_attempts": failed});
-        if failed >= signing::MAX_ATTEMPTS {
-            values["locked_until"] = json!(ts(now() + chrono::Duration::minutes(signing::LOCKOUT_MINUTES)));
+        if count {
+            let failed = crate::int(&signer, "failed_attempts") + 1;
+            let mut values = json!({"failed_attempts": failed});
+            if failed >= signing::MAX_ATTEMPTS {
+                values["locked_until"] = json!(ts(now() + chrono::Duration::minutes(signing::LOCKOUT_MINUTES)));
+            }
+            set_signer(k, sys, &mut tx, sid, values).await?;
         }
-        set_signer(k, sys, &mut tx, sid, values).await?;
         let actor = s(&signer, "email").unwrap_or_default().to_string();
         let detail = format!("{}: {}", provider.name, crate::clean(why, 300));
         event::record(k, sys, &mut tx, &request, Entry::new("Provider Refused", &actor).signer(&signer).details(detail)).await?;
@@ -697,11 +875,43 @@ pub async fn forget_stale(k: &Kernel, ctx: &Ctx) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seal_key::Key;
 
     fn described(identify: &str) -> Value {
+        let (_, anchor) = authority();
         json!({"base": "https://qtsp.example/csc/v2", "allowed_hosts": ["login.qtsp.example"], "meta": {"sign": {
             "role": "signing", "returns": "raw_signature", "identify": identify, "client_id": "c 1&x",
-            "authorize": "https://login.qtsp.example/authorize?hash={hash}&state={state}"}}})
+            "authorize": "https://login.qtsp.example/authorize?hash={hash}&state={state}",
+            "trust_anchors": [{"pem": anchor.to_pem(x509_cert::der::pem::LineEnding::LF).unwrap(), "qualified": true}]}}})
+    }
+
+    fn authority() -> (Key, Certificate) {
+        let key = Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
+        let cert = crate::seal_key::issue(&key, "Unit Anchor", None, true, None).unwrap();
+        (key, cert)
+    }
+
+    #[test]
+    fn a_certificate_off_the_anchors_or_not_for_signing_is_refused() {
+        let ca = authority();
+        let mut d = described("https://qtsp.example/a");
+        let anchor = ca.1.to_pem(x509_cert::der::pem::LineEnding::LF).unwrap();
+        d["meta"]["sign"]["trust_anchors"] = json!([{"pem": anchor, "qualified": true}]);
+        let p = Provider::from_description("qtsp", &d).unwrap();
+        let key = Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
+        let leaf = crate::seal_key::issue(&key, "Ana Alves", Some((&ca.0, &ca.1)), false, Some("ana@client.test")).unwrap();
+        assert_eq!(p.verify_chain(std::slice::from_ref(&leaf), since_epoch()), Ok(true), "issued by the qualified anchor");
+        assert_eq!(email_of(&leaf).as_deref(), Some("ana@client.test"));
+        let other = authority();
+        let stranger = crate::seal_key::issue(&key, "Ana Alves", Some((&other.0, &other.1)), false, Some("ana@client.test")).unwrap();
+        assert!(p.verify_chain(&[stranger], since_epoch()).unwrap_err().contains("does not chain"), "another authority");
+        assert!(p.verify_chain(std::slice::from_ref(&ca.1), since_epoch()).unwrap_err().contains("not issued for signing"), "a CA's own certificate");
+        let later = since_epoch() + std::time::Duration::from_secs(20 * 365 * 24 * 3600);
+        assert!(p.verify_chain(std::slice::from_ref(&leaf), later).is_err(), "out of its dates");
+        d["meta"]["sign"]["trust_anchors"][0]["qualified"] = json!(false);
+        assert_eq!(Provider::from_description("qtsp", &d).unwrap().verify_chain(&[leaf], since_epoch()), Ok(false), "an anchor not marked qualified");
+        d["meta"]["sign"]["trust_anchors"] = json!([]);
+        assert!(Provider::from_description("qtsp", &d).unwrap_err().contains("trust_anchors"));
     }
 
     #[test]
@@ -730,20 +940,21 @@ mod tests {
     #[test]
     fn a_state_for_another_signer_or_phase_is_refused() {
         let (key, tenant, request, signer) = (b"k".repeat(32), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-        let st = state(&key, tenant, request, signer, 1, 1_900_000_000);
+        let st = state(&key, tenant, request, signer, "n1", 1, 1_900_000_000);
         let (exp, phase, who, tag) = read_state(&st).unwrap();
         assert_eq!((exp, phase, who), (1_900_000_000, 1, signer));
-        assert!(state_valid(&key, tenant, request, signer, phase, exp, &tag));
-        assert!(!state_valid(&key, tenant, request, signer, 2, exp, &tag), "another phase");
-        assert!(!state_valid(&key, tenant, request, Uuid::now_v7(), phase, exp, &tag), "another signer");
-        assert!(!state_valid(&key, tenant, Uuid::now_v7(), signer, phase, exp, &tag), "another request");
-        assert!(!state_valid(&key, tenant, request, signer, phase, exp + 60, &tag), "a later end");
-        assert!(!state_valid(&b"o".repeat(32), tenant, request, signer, phase, exp, &tag), "another workspace key");
+        assert!(state_valid(&key, tenant, request, signer, "n1", phase, exp, &tag));
+        assert!(!state_valid(&key, tenant, request, signer, "n1", 2, exp, &tag), "another phase");
+        assert!(!state_valid(&key, tenant, request, Uuid::now_v7(), "n1", phase, exp, &tag), "another signer");
+        assert!(!state_valid(&key, tenant, request, signer, "n2", phase, exp, &tag), "another nonce (a reassignment)");
+        assert!(!state_valid(&key, tenant, Uuid::now_v7(), signer, "n1", phase, exp, &tag), "another request");
+        assert!(!state_valid(&key, tenant, request, signer, "n1", phase, exp + 60, &tag), "a later end");
+        assert!(!state_valid(&b"o".repeat(32), tenant, request, signer, "n1", phase, exp, &tag), "another workspace key");
         assert!(read_state("short").is_none());
         // The verifier is the state's, and its challenge is S256.
         let v = verifier(&key, &st);
         assert_eq!(v, verifier(&key, &st));
-        assert_ne!(v, verifier(&key, &state(&key, tenant, request, signer, 2, 1_900_000_000)));
+        assert_ne!(v, verifier(&key, &state(&key, tenant, request, signer, "n1", 2, 1_900_000_000)));
         assert_eq!(challenge(&v), URL_SAFE_NO_PAD.encode(Sha256::digest(v.as_bytes())));
     }
 }

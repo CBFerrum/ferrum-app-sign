@@ -224,7 +224,7 @@ describe("signing", () => {
     for (const other of ["राम शर्मा", "محمد", "李雷", "Zoë 李"]) expect(fontShows(other)).toBe(false);
   });
 
-  it("sends a drawing of what the fonts cannot show, and none of what they can", () => {
+  it("sends a drawing of a typed mark the fonts cannot show, never of a field's value", () => {
     const rich = [box("sig", "Signature", 1, 10), box("nm", "Name", 1, 40), box("t", "Text", 1, 70), box("lat", "Text", 1, 100)];
     const e = emptyEntry();
     e.signature = { text: "राम" };
@@ -232,12 +232,13 @@ describe("signing", () => {
     const draw = (text: string, typed: boolean) => `data:image/png;base64,${typed ? "T" : "P"}${text.length}`;
     const body = signBody(rich, e, { name: "राम शर्मा", draw });
     expect(body.signature).toEqual({ text: "राम", image: "data:image/png;base64,T3" });
-    expect(body.images).toEqual({ nm: "data:image/png;base64,P9", t: "data:image/png;base64,P6" });
+    expect("images" in body).toBe(false);
+    expect(body.values).toEqual({ t: "नमस्ते", lat: "Acme" });
     e.signature = { text: "Ram" };
     e.values = { lat: "Acme" };
     const latin = signBody(rich, e, { name: "Ram Sharma", draw });
     expect(latin.signature).toEqual({ text: "Ram" });
-    expect(latin.images).toBeUndefined();
+    expect("images" in latin).toBe(false);
   });
 
   it("sends no mark for a box the signer does not have", () => {

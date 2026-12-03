@@ -90,6 +90,35 @@ pub fn made_seal(p384: bool) -> (String, String) {
     (key.pem().expect("a key"), cert.to_pem(x509_cert::der::pem::LineEnding::LF).expect("a certificate"))
 }
 
+/// A certificate authority for tests: its key (PKCS#8 PEM) and self-signed certificate (PEM), to stand as a trust service's
+/// anchor.
+#[doc(hidden)]
+pub fn made_authority() -> (String, String) {
+    use x509_cert::der::EncodePem;
+    let key = seal_key::Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
+    let cert = seal_key::issue(&key, "Test Trust Anchor", None, true, None).expect("a certificate");
+    (key.pem().expect("a key"), cert.to_pem(x509_cert::der::pem::LineEnding::LF).expect("a certificate"))
+}
+
+/// A signer's key (PKCS#8 PEM) and certificate (PEM) issued by the authority `(key, certificate)` of [`made_authority`],
+/// naming `name` with `email` as its alternative name. For tests.
+#[doc(hidden)]
+pub fn made_signer(authority: &(String, String), name: &str, email: &str) -> (String, String) {
+    use x509_cert::der::{DecodePem, EncodePem};
+    let ca_key = seal_key::Key::parse(&authority.0).expect("the authority's key");
+    let ca = x509_cert::Certificate::from_pem(authority.1.as_bytes()).expect("the authority's certificate");
+    let key = seal_key::Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
+    let cert = seal_key::issue(&key, name, Some((&ca_key, &ca)), false, Some(email)).expect("a certificate");
+    (key.pem().expect("a key"), cert.to_pem(x509_cert::der::pem::LineEnding::LF).expect("a certificate"))
+}
+
+/// Each signature of a PDF, oldest first: whether it checks over its own revision, and its certificate's subject. For
+/// tests.
+#[doc(hidden)]
+pub fn signatures_in(pdf: &[u8]) -> Vec<(bool, Option<String>)> {
+    pades::each(pdf).into_iter().map(|c| (c.valid, c.subject)).collect()
+}
+
 /// This app's reports.
 pub fn reports() -> Vec<Arc<dyn ReportSource>> {
     vec![Arc::new(reports::SignReports)]

@@ -80,7 +80,6 @@
     - {name: decimals, type: int, min: 0, max: 6, description: "Number: places after the point allowed (default 0)"}
     - {name: accept, type: data, max_length: 100, description: "Attachment: the kinds of file allowed, any of pdf, png, jpg separated by commas (default all three); at most 10 MB"}
     - {name: value, type: text, read_only: true, no_copy: true, description: "What the signer entered (name, date, text, Yes/No, a choice, a number, an attachment's file; signatures are kept on the signer)"}
-    - {name: value_image, type: text, read_only: true, hidden: true, no_copy: true, description: "The signer's browser's drawing of a value the standard fonts cannot show (a name in Devanagari): stamped instead of the text, which stays the value"}
 
 - name: SignDocument
   label: Sign Document
@@ -191,6 +190,8 @@
     - {name: pending_file, type: data, max_length: 40, read_only: true, hidden: true, no_copy: true, description: "The revision prepared for this signer's digital signature, while they approve it"}
     - {name: pending_digest, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true}
     - {name: pending_until, type: datetime, read_only: true, hidden: true, no_copy: true}
+    - {name: pending_base, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true, description: "SHA-256 of the working document the prepared revision was made from"}
+    - {name: provider_nonce, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true, description: "Bound into the provider step's state; changed when the signer is reassigned, so a step under way no longer counts"}
 
 - name: SignRequest
   label: Sign Request
