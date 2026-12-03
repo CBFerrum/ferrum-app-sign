@@ -574,20 +574,22 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
     };
     let submission = hex::encode(Sha256::digest(raw));
     let sys = system(k, tenant).await?;
-    let (reply, seal_id) = with_retry(|| async {
+    // Values the document's standard fonts cannot show, printed by the PDF service before the transaction that records them.
+    let printed = print_values(k, &sys, token_str, c, &body).await?;
+    let recorded = with_retry(|| async {
         let mut tx = k.db.tenant_tx(tenant).await?;
         let o = open(k, &sys, &mut tx, token_str, c).await?;
         // A repeated submission (a retry after a lost answer) gets the first one's answer.
         if s(&o.signer, "status") == Some("Signed") {
             tx.rollback().await?;
             if s(&o.signer, "submission_hash") == Some(submission.as_str()) {
-                return Ok((Reply::Ok(json!({"status": "Signed", "request_status": s(&o.request, "status"), "replayed": true})), None));
+                return Ok((Reply::Ok(json!({"status": "Signed", "request_status": s(&o.request, "status"), "replayed": true})), None, vec![]));
             }
             return Err(Error::Conflict("you have already signed this document".into()));
         }
         if let Some(message) = gate(&o)? {
             tx.rollback().await?;
-            return Ok((Reply::Gone(message, o.state()), None));
+            return Ok((Reply::Gone(message, o.state()), None, vec![]));
         }
         if let Some(e) = access(k, &sys, &mut tx, &o, c).await? {
             tx.commit().await?;
@@ -607,12 +609,25 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
             return Err(Error::Forbidden(why.into()));
         }
         let plan = prepare(&o, &body, &sys.today().to_string())?;
-        let (status, all_signed) = apply_signature(k, &sys, &mut tx, &o, plan, c, &submission).await?;
-        tx.commit().await?;
+        // Each printed value is kept beside the value it prints, the file the request's; only for the value it printed.
+        let kept: Vec<(Uuid, Uuid)> =
+            printed.iter().filter(|(fid, _, v)| plan.values.iter().any(|(f, w)| f == fid && w == v)).map(|(fid, file, _)| (*fid, *file)).collect();
         let rid = doc_id(&o.request)?;
-        Ok((Reply::Ok(json!({"status": "Signed", "request_status": status, "replayed": false})), all_signed.then_some(rid)))
+        let (status, all_signed) = apply_signature(k, &sys, &mut tx, &o, plan, c, &submission).await?;
+        for (fid, file) in &kept {
+            k.set_child_values_tx(&sys, &mut tx, "SignRequest", "fields", *fid, obj(json!({"value_file": file.to_string()}))).await?;
+            document::attach(&mut tx, tenant, *file, "SignRequest", rid).await?;
+        }
+        tx.commit().await?;
+        Ok((Reply::Ok(json!({"status": "Signed", "request_status": status, "replayed": false})), all_signed.then_some(rid), kept))
     })
-    .await?;
+    .await;
+    // A refusal, or a value not kept: its printed form goes.
+    let kept: Vec<Uuid> = recorded.as_ref().map(|r| r.2.iter().map(|(_, f)| *f).collect()).unwrap_or_default();
+    for (_, file, _) in printed.iter().filter(|(_, f, _)| !kept.contains(f)) {
+        let _ = k.delete_file(&sys, *file).await;
+    }
+    let (reply, seal_id, _) = recorded?;
     let Some(rid) = seal_id else { return Ok(reply) };
     // The last signature: seal now. A failure is kept on the request and retried by maintenance.
     let completed = matches!(seal::seal(k, tenant, rid).await, Ok(true));
@@ -625,6 +640,113 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
         }
         other => other,
     })
+}
+
+/// The field types whose value is stamped as text (see `seal::stamps`).
+const TEXT_MARKS: [&str; 5] = ["Name", "Date Signed", "Text", "Dropdown", "Number"];
+
+/// sign-font: the values of a submission the document's standard fonts cannot show, each printed by the server's PDF service
+/// as a one-line PDF the size of its box and stored: `(field row, file, value)`. Run before (and outside) the transaction
+/// that records the signature, and only for a signer the link, its code and its turn let sign now (anything else is
+/// refused by that transaction, with nothing printed).
+async fn print_values(k: &Kernel, sys: &Ctx, token_str: &str, c: &Client, body: &Map<String, Value>) -> Result<Vec<(Uuid, Uuid, String)>> {
+    let mut tx = k.db.tenant_tx(sys.tenant).await?;
+    let opened = open(k, sys, &mut tx, token_str, c).await;
+    tx.rollback().await?;
+    let Ok(o) = opened else { return Ok(vec![]) };
+    let ready = s(&o.signer, "status") != Some("Signed")
+        && matches!(gate(&o), Ok(None))
+        && !crate::provider::digital(&o.request)
+        && !code_pending(&o)
+        && code_given(&o, c).await;
+    let Some(plan) = ready.then(|| prepare(&o, body, &sys.today().to_string()).ok()).flatten() else { return Ok(vec![]) };
+    let fields = o.my_fields();
+    let todo: Vec<(&Doc, Uuid, String)> = plan
+        .values
+        .iter()
+        .filter(|(_, v)| !pdf::shows(v))
+        .filter_map(|(fid, v)| fields.iter().find(|f| id(f, "id") == Some(*fid)).map(|f| (f, *fid, v.clone())))
+        .filter(|(f, _, _)| s(f, "field_type").is_some_and(|t| TEXT_MARKS.contains(&t)))
+        .collect();
+    if todo.is_empty() {
+        return Ok(vec![]);
+    }
+    if !k.pdf_enabled() {
+        let errors = todo
+            .iter()
+            .map(|(f, fid, _)| {
+                let label = s(f, "label").or(s(f, "field_type")).unwrap_or("field");
+                FieldError::new(
+                    format!("values.{fid}"),
+                    format!("{label}: this value has characters the document's fonts cannot show, and this server has no PDF service to print them"),
+                )
+            })
+            .collect();
+        return Err(Error::Validation(errors));
+    }
+    let mut made: Vec<(Uuid, Uuid, String)> = Vec::new();
+    for (f, fid, v) in todo {
+        match print_one(k, sys, f, &v).await {
+            Ok(file) => made.push((fid, file, v)),
+            Err(e) => {
+                for (_, file, _) in &made {
+                    let _ = k.delete_file(sys, *file).await;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// Whether the signer's access code, when they have one, is the one given (read only: [`access`] counts a wrong one).
+async fn code_given(o: &Opened, c: &Client) -> bool {
+    let Some(hash) = s(&o.signer, "access_code_hash") else { return true };
+    if time(&o.signer, "locked_until").is_some_and(|u| u > now()) {
+        return false;
+    }
+    match c.access_code.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(code) => token::code_matches(code, hash).await,
+        None => false,
+    }
+}
+
+/// One value printed by the PDF service: a page the size of the field's box, the value on one line at the size a Text mark
+/// would take, escaped; checked to be one page and stored.
+async fn print_one(k: &Kernel, sys: &Ctx, f: &Doc, v: &str) -> Result<Uuid> {
+    let (w, h) = (coord(f, "width").unwrap_or_default(), coord(f, "height").unwrap_or_default());
+    let size = pdf::text_size(v, w, h);
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><style>@page{{size:{w}pt {h}pt;margin:0}}html,body{{margin:0}}div{{width:{w}pt;height:{h}pt;line-height:{h}pt;font-size:{size}pt;white-space:nowrap;overflow:hidden;font-family:sans-serif}}</style><div dir=auto>{}</div>",
+        escape(v)
+    );
+    let bytes = k.html_to_pdf(&html).await?;
+    let pages = tokio::task::spawn_blocking({
+        let bytes = bytes.clone();
+        move || pdf::inspect(&bytes)
+    })
+    .await
+    .map_err(|_| Error::internal("reading a printed value failed"))?
+    .map_err(|e| Error::internal(format!("the PDF service printed a value that cannot be read: {e}")))?;
+    if pages.len() != 1 {
+        return Err(Error::internal("the PDF service printed a value on more than one page"));
+    }
+    let stored = k.store_file(sys, None, "value.pdf", "application/pdf", &bytes).await?;
+    stored.get("id").and_then(Value::as_str).and_then(|v| v.parse().ok()).ok_or_else(|| Error::internal("stored file without id"))
+}
+
+/// Text as HTML takes it: `& < > " '` escaped.
+fn escape(v: &str) -> String {
+    v.chars()
+        .map(|ch| match ch {
+            '&' => "&amp;".to_string(),
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            '"' => "&quot;".to_string(),
+            '\'' => "&#39;".to_string(),
+            other => other.to_string(),
+        })
+        .collect()
 }
 
 pub(crate) async fn apply_signature(k: &Kernel, sys: &Ctx, tx: &mut Tx, o: &Opened, plan: Submission, c: &Client, submission: &str) -> Result<(String, bool)> {

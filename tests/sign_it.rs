@@ -102,6 +102,43 @@ fn contract_pdf(label: &str) -> Vec<u8> {
     out
 }
 
+/// A one-page PDF of `w` × `h` points with one line of text in a standard font: what the PDF service stand-in prints a
+/// value as.
+fn page_pdf(w: i64, h: i64) -> Vec<u8> {
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let mut font = Dictionary::new();
+    font.set("Type", Object::Name(b"Font".to_vec()));
+    font.set("Subtype", Object::Name(b"Type1".to_vec()));
+    font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+    let mut fonts = Dictionary::new();
+    fonts.set("F1", doc.add_object(font));
+    let mut res = Dictionary::new();
+    res.set("Font", fonts);
+    let content = doc.add_object(Stream::new(Dictionary::new(), b"BT /F1 10 Tf 2 5 Td (printed) Tj ET".to_vec()));
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", pages_id);
+    page.set("Contents", content);
+    page.set("Resources", res);
+    page.set("MediaBox", vec![Object::Integer(0), Object::Integer(0), Object::Integer(w), Object::Integer(h)]);
+    let kid = doc.add_object(page);
+    let mut tree = Dictionary::new();
+    tree.set("Type", Object::Name(b"Pages".to_vec()));
+    tree.set("Count", 1i64);
+    tree.set("Kids", vec![Object::Reference(kid)]);
+    doc.objects.insert(pages_id, Object::Dictionary(tree));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", pages_id);
+    let catalog = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
 /// A drawn signature: a transparent canvas with a dark stroke, as a PNG data URL.
 fn drawn(w: u32, h: u32) -> String {
     let mut data = vec![0u8; (w * h * 4) as usize];
@@ -3444,9 +3481,12 @@ fn a_typed_devanagari_signature_is_stamped_as_an_image_and_kept_as_text() {
 /// SGN-14, as decided after the batch's review (M3): a typed signature the PDF's fonts cannot show arrives with the
 /// browser's drawing of it: the drawing is stamped, the text is kept (signer, trail), and the trail says the browser drew
 /// it. A field's value never takes a drawing: it is stamped as typed, and a body that sends one is refused. A drawing of a
-/// mark the fonts show is ignored.
+/// mark the fonts show is ignored. (sign-font: a value the fonts cannot show is printed by the server's PDF service.)
 async fn any_script() {
-    let t = boot(KernelSettings::default()).await;
+    let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+    let (base, seen) = pdf_service(sqlx::PgPool::connect(&url).await.expect("the stand-in's connection")).await;
+    seen.lock().unwrap().answer = Some(page_pdf(200, 20));
+    let t = boot(KernelSettings { pdf_url: Some(base), ..Default::default() }).await;
     let acme = t.tenant("acme", &["sign"], "UTC").await;
     let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
     let pdf = contract_pdf("Scripts");
@@ -3898,4 +3938,100 @@ async fn address_brand() {
     let page = t.site_with(&acme, "GET", &format!("/s/{token}"), &[("x-ferrum-brand", &second.to_string())], vec![]).await.expect("the page");
     let html = String::from_utf8(page.body).unwrap();
     assert!(html.contains(&format!("/_brand/acme/{second}.css")), "the address's brand: {html}");
+}
+
+// ───────────────────────────── sign-font ─────────────────────────────
+
+/// sign-font's setting: a PDF service stand-in (none when `service` is false) that prints a value as a one-page PDF, and a
+/// request for Cleo with a Signature and a Text field "Greeting" of 200 × 20 points. Answers the request, Cleo's link, the
+/// Greeting field's id and what the service saw.
+async fn greeting(service: bool) -> (T, Tenant, Ctx, Uuid, String, String, Arc<Mutex<Converted>>) {
+    let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+    let (base, seen) = pdf_service(sqlx::PgPool::connect(&url).await.expect("the stand-in's connection")).await;
+    seen.lock().unwrap().answer = Some(page_pdf(200, 20));
+    let t = boot(KernelSettings { pdf_url: service.then_some(base), ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let d = json!({"title": "Greeting", "document": t.upload(&asha, "g.pdf", &contract_pdf("Greeting")).await,
+        "signers": [{"role": "Client", "name": "Cleo", "email": "cleo@client.test"}],
+        "fields": [field("Client", "Signature", "S", 1, 72, 600, 200, 50),
+                   json!({"role": "Client", "field_type": "Text", "label": "Greeting", "page": 1, "x": 72, "y": 700, "width": 200, "height": 20, "required": false})]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let token = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    let field = field_id(&t.get(&asha, "SignRequest", id).await, "Greeting");
+    (t, acme, asha, id, token, field, seen)
+}
+
+/// The Greeting field's row of the request.
+async fn greeting_row(t: &T, asha: &Ctx, id: Uuid) -> Value {
+    t.get(asha, "SignRequest", id).await["fields"].as_array().unwrap().iter().find(|f| f["label"] == json!("Greeting")).unwrap().clone()
+}
+
+#[test]
+fn a_typed_devanagari_value_is_printed_by_the_pdf_service() {
+    run(devanagari_value());
+}
+
+/// sign-font: a value in a script the standard fonts cannot show is printed by the PDF service in a page the size of its
+/// box, kept beside the value, and placed in the box on the sealed page instead of `?` marks.
+async fn devanagari_value() {
+    let (t, acme, asha, id, token, greeting, seen) = greeting(true).await;
+    let body = json!({"consent": true, "signature": {"text": "Cleo"}, "values": {greeting: "राम कुमार"}});
+    t.sign(&acme, &token, None, body).await.unwrap();
+    let row = greeting_row(&t, &asha, id).await;
+    assert!(row["value"] == json!("राम कुमार") && row["value_file"].is_string(), "{row}");
+    let html = seen.lock().unwrap().bodies.join("\n");
+    assert!(html.contains("राम कुमार") && html.contains("size:200pt 20pt"), "{html}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!(r["status"], json!("Completed"), "{}", r["seal_error"]);
+    let file: Uuid = r["sealed_document"].as_str().unwrap()[7..].parse().unwrap();
+    let sealed = lopdf::Document::load_mem(&t.k.read_file(&asha, file).await.unwrap().2).unwrap();
+    let page = String::from_utf8_lossy(&sealed.get_page_content(sealed.get_pages()[&1])).to_string();
+    assert!(page.contains("/Fv0 Do") && !page.contains("3f3f3f"), "the printed value, no question marks: {page}");
+}
+
+#[test]
+fn a_value_the_fonts_cannot_show_is_refused_without_a_pdf_service() {
+    run(no_service_for_a_value());
+}
+
+/// sign-font: with no PDF service the value is refused, with the words, and nothing of the submission is kept.
+async fn no_service_for_a_value() {
+    let (t, acme, asha, id, token, greeting, _) = greeting(false).await;
+    let body = json!({"consent": true, "signature": {"text": "Cleo"}, "values": {greeting: "नमस्ते"}});
+    let m = refused(t.sign(&acme, &token, None, body).await, "invalid");
+    assert!(m.contains("this value has characters the document's fonts cannot show, and this server has no PDF service to print them"), "{m}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_ne!(signer_row(&r, "Client")["status"], json!("Signed"));
+    assert!(greeting_row(&t, &asha, id).await["value"].is_null(), "nothing stored");
+}
+
+#[test]
+fn a_hostile_value_is_escaped_in_the_html() {
+    run(hostile_value());
+}
+
+/// sign-font: a value goes into the page the service prints only escaped.
+async fn hostile_value() {
+    let (t, acme, _, _, token, greeting, seen) = greeting(true).await;
+    let body = json!({"consent": true, "signature": {"text": "Cleo"}, "values": {greeting: "<script>x</script>ک"}});
+    t.sign(&acme, &token, None, body).await.unwrap();
+    let html = seen.lock().unwrap().bodies.join("\n");
+    assert!(html.contains("&lt;script&gt;x&lt;/script&gt;ک") && !html.contains("<script>x"), "{html}");
+}
+
+#[test]
+fn a_latin_value_is_stamped_as_before() {
+    run(latin_value());
+}
+
+/// sign-font: a value the standard fonts show never reaches the PDF service.
+async fn latin_value() {
+    let (t, acme, asha, id, token, greeting, seen) = greeting(true).await;
+    let body = json!({"consent": true, "signature": {"text": "Cleo"}, "values": {greeting: "Hello"}});
+    t.sign(&acme, &token, None, body).await.unwrap();
+    assert!(seen.lock().unwrap().paths.is_empty(), "no call to the PDF service");
+    let row = greeting_row(&t, &asha, id).await;
+    assert!(row["value"] == json!("Hello") && row["value_file"].is_null(), "{row}");
 }

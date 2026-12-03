@@ -253,6 +253,11 @@ pub fn fit_text(text: &str, w: f64, h: f64) -> Option<f64> {
     (size >= MIN_FONT).then_some(size)
 }
 
+/// The size a Text mark of `text` takes in a `w` × `h` box (what [`stamp_page`] draws it at).
+pub fn text_size(text: &str, w: f64, h: f64) -> f64 {
+    fit_text(text, w, h).unwrap_or(MIN_FONT)
+}
+
 /// A number for a content stream: at most three decimals, no exponent.
 fn num(v: f64) -> String {
     let s = format!("{:.3}", (v * 1000.0).round() / 1000.0);
@@ -297,6 +302,8 @@ pub enum Mark {
     Text(String),
     /// A ticked checkbox.
     Check,
+    /// A value set by the PDF service: a one-page PDF placed in the box (a value the standard fonts cannot show).
+    Page(Vec<u8>),
 }
 
 /// One value to draw: `page` counts from 1; the box is in points from the top-left corner of
@@ -419,6 +426,68 @@ fn fresh_name(dict: &Dictionary, base: &str) -> String {
     (0u32..).map(|i| format!("{base}{i}")).find(|n| !dict.has(n.as_bytes())).unwrap_or_else(|| base.to_string())
 }
 
+/// A one-page PDF (a value the PDF service printed) as a Form XObject of `doc`: its page's content, and every object its
+/// resources reach copied in with new ids. Answers the form and the page's media box (the form's `BBox`).
+fn place_page(doc: &mut Document, bytes: &[u8]) -> Result<(ObjectId, [f64; 4]), String> {
+    let src = Document::load_mem(bytes).map_err(|e| format!("a printed value cannot be read ({e})"))?;
+    let pages = src.get_pages();
+    if pages.len() != 1 {
+        return Err("a printed value is not one page".into());
+    }
+    let page = *pages.values().next().ok_or("a printed value is not one page")?;
+    let media = inherited(&src, page, b"MediaBox").and_then(|o| rect(&src, o)).ok_or("a printed value has no page box")?;
+    if !(media[2] - media[0] >= 1.0 && media[3] - media[1] >= 1.0) {
+        return Err("a printed value has an empty page box".into());
+    }
+    let resources = match inherited(&src, page, b"Resources").map(|o| deref(&src, o)) {
+        Some(Object::Dictionary(d)) => d.clone(),
+        _ => Dictionary::new(),
+    };
+    let mut map = BTreeMap::new();
+    let resources = import(&Object::Dictionary(resources), &src, doc, &mut map);
+    let mut dict = Dictionary::new();
+    dict.set("Type", Object::Name(b"XObject".to_vec()));
+    dict.set("Subtype", Object::Name(b"Form".to_vec()));
+    dict.set("BBox", media.iter().map(|v| Object::Real(*v as f32)).collect::<Vec<_>>());
+    dict.set("Resources", resources);
+    Ok((doc.add_object(compressed(dict, src.get_page_content(page))), media))
+}
+
+/// `obj` of `src` copied into `doc`: each object it refers to copied once with a new id (`map`, filled before descending,
+/// so cycles end), dictionaries, arrays and streams walked; a `Parent` key is dropped.
+fn import(obj: &Object, src: &Document, doc: &mut Document, map: &mut BTreeMap<ObjectId, ObjectId>) -> Object {
+    let dict = |d: &Dictionary, doc: &mut Document, map: &mut BTreeMap<ObjectId, ObjectId>| {
+        let mut out = Dictionary::new();
+        for (k, v) in d.iter() {
+            if k.as_slice() != b"Parent" {
+                out.set(k.clone(), import(v, src, doc, map));
+            }
+        }
+        out
+    };
+    match obj {
+        Object::Reference(id) => {
+            if let Some(n) = map.get(id) {
+                return Object::Reference(*n);
+            }
+            let n = doc.new_object_id();
+            map.insert(*id, n);
+            let target = src.get_object(*id).cloned().unwrap_or(Object::Null);
+            let copied = import(&target, src, doc, map);
+            doc.objects.insert(n, copied);
+            Object::Reference(n)
+        }
+        Object::Dictionary(d) => Object::Dictionary(dict(d, doc, map)),
+        Object::Array(a) => Object::Array(a.iter().map(|o| import(o, src, doc, map)).collect()),
+        Object::Stream(s) => {
+            let mut copy = s.clone();
+            copy.dict = dict(&s.dict, doc, map);
+            Object::Stream(copy)
+        }
+        other => other.clone(),
+    }
+}
+
 fn image_xobject(doc: &mut Document, img: &Image) -> ObjectId {
     let base = |space: &str| {
         let mut d = Dictionary::new();
@@ -483,6 +552,15 @@ fn stamp_page(doc: &mut Document, page: ObjectId, stamps: &[&Stamp], fonts: (Obj
                     num(baseline),
                     hex::encode(encode(text))
                 ));
+            }
+            Mark::Page(bytes) => {
+                let (form, [a, b, c, d]) = place_page(doc, bytes)?;
+                let (sx, sy) = (w / (c - a), h / (d - b));
+                let xobjects = res.get(b"XObject").and_then(Object::as_dict).map_err(|e| e.to_string())?;
+                let taken: Vec<&String> = images.iter().map(|(n, _)| n).collect();
+                let name = (0u32..).map(|i| format!("Fv{i}")).find(|n| !xobjects.has(n.as_bytes()) && !taken.contains(&n)).unwrap_or_default();
+                images.push((name.clone(), form));
+                out.push_str(&format!("q {} 0 0 {} {} {} cm /{name} Do Q\n", num(sx), num(sy), num(x - a * sx), num(y - b * sy)));
             }
             Mark::Check => {
                 let side = w.min(h);
@@ -806,6 +884,35 @@ pub(crate) mod tests {
     fn page_text(doc: &Document, page: u32) -> String {
         let id = doc.get_pages()[&page];
         String::from_utf8_lossy(&doc.get_page_content(id)).to_string()
+    }
+
+    /// sign-font: a one-page PDF (a value the PDF service printed) is placed in its box as a form, scaled to it, with the
+    /// objects its resources reach copied in (its font resolves in the stamped file).
+    #[test]
+    fn a_placed_page_draws_inside_its_box() {
+        let value = sample(&[(100.0, 20.0, 0)]);
+        let target = sample(&[(612.0, 792.0, 0)]);
+        let out = stamp(&target, &[Stamp { page: 1, x: 72.0, y: 100.0, width: 200.0, height: 40.0, mark: Mark::Page(value) }]).unwrap();
+        let doc = Document::load_mem(&out.bytes).unwrap();
+        assert!(page_text(&doc, 1).contains("q 2 0 0 2 72 652 cm /Fv0 Do Q"), "{}", page_text(&doc, 1));
+        let page = doc.get_pages()[&1];
+        let res = doc.get_dictionary(page).unwrap().get(b"Resources").unwrap();
+        let res = deref(&doc, res).as_dict().unwrap();
+        let form = deref(&doc, res.get(b"XObject").unwrap()).as_dict().unwrap().get(b"Fv0").unwrap().as_reference().unwrap();
+        let form = doc.get_object(form).unwrap().as_stream().unwrap();
+        assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+        let fonts = deref(&doc, form.dict.get(b"Resources").unwrap()).as_dict().unwrap().get(b"Font").unwrap();
+        let f1 = deref(&doc, fonts).as_dict().unwrap().get(b"F1").unwrap();
+        assert_eq!(deref(&doc, f1).as_dict().unwrap().get(b"BaseFont").unwrap().as_name().unwrap(), b"Helvetica", "the form's font is in the file");
+        assert_eq!(inspect(&out.bytes).unwrap().len(), 1);
+        assert!(
+            stamp(
+                &target,
+                &[Stamp { page: 1, x: 72.0, y: 100.0, width: 200.0, height: 40.0, mark: Mark::Page(sample(&[(100.0, 20.0, 0), (100.0, 20.0, 0)])) }]
+            )
+            .is_err(),
+            "one page only"
+        );
     }
 
     #[test]

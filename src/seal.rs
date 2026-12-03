@@ -182,10 +182,11 @@ async fn build(
         }
     };
     let store = |name: String, bytes: Vec<u8>| store_pdf(k, sys, name, bytes);
+    let drawn = printed(k, sys, doc).await?;
     let mut extra: Vec<Extra> = Vec::new();
     for d in docs.iter().filter(|d| d.n > 1) {
         let original = read(d).await?;
-        let marks = stamps(doc, d.n).map_err(Error::invalid)?;
+        let marks = stamps(doc, d.n, &drawn).map_err(Error::invalid)?;
         let signed = tokio::task::spawn_blocking(move || pdf::stamp(&original, &marks))
             .await
             .map_err(|_| Error::internal("sealing the PDF failed"))?
@@ -196,7 +197,7 @@ async fn build(
         extra.push(Extra { row, file, sha: signed.sha256, n: d.n, name: d.name.clone(), original_sha: d.sha256.clone() });
     }
     let original = read(main).await?;
-    let marks = stamps(doc, 1).map_err(Error::invalid)?;
+    let marks = stamps(doc, 1, &drawn).map_err(Error::invalid)?;
     let more = extra.iter().map(|e| (e.n, e.name.clone(), e.original_sha.clone(), e.sha.clone())).collect();
     let note = match &digital {
         Some(d) => Some(SealNote::new(d, settings, stamping)?),
@@ -226,6 +227,18 @@ async fn build(
     let name = format!("{} - signed.pdf", if title.trim().is_empty() { s(doc, "number").unwrap_or("document") } else { title.trim() });
     let file = store(name, sealed.bytes.clone()).await?;
     Ok(Some(Built { file, sealed, extra, certificate: None }))
+}
+
+/// The printed forms of the request's values the standard fonts cannot show (`value_file`, made by the PDF service when the
+/// signer signed), by field row: read outside any transaction.
+async fn printed(k: &Kernel, sys: &Ctx, doc: &Doc) -> Result<HashMap<Uuid, Vec<u8>>> {
+    let mut out = HashMap::new();
+    for f in rows(doc, "fields") {
+        let (Some(row), Some(file)) = (crate::id(&f, "id"), s(&f, "value_file").and_then(|v| v.parse::<Uuid>().ok())) else { continue };
+        let bytes = document::bytes(k, sys.tenant, file).await.map_err(|e| Error::invalid(format!("a value's printed form cannot be read: {e}")))?;
+        out.insert(row, bytes);
+    }
+    Ok(out)
 }
 
 async fn store_pdf(k: &Kernel, sys: &Ctx, name: String, bytes: Vec<u8>) -> Result<Uuid> {
@@ -475,8 +488,9 @@ pub fn kind(seal: Option<&SealNote>) -> String {
     }
 }
 
-/// What each field shows on the sealed pages.
-pub fn stamps(doc: &Doc, document_no: usize) -> std::result::Result<Vec<Stamp>, String> {
+/// What each field shows on the sealed pages; `drawn`, the printed form of each value the standard fonts cannot show (by
+/// field row, see [`printed`]).
+pub fn stamps(doc: &Doc, document_no: usize, drawn: &HashMap<Uuid, Vec<u8>>) -> std::result::Result<Vec<Stamp>, String> {
     let signers: HashMap<String, Doc> = rows(doc, "signers").into_iter().map(|r| (role_key(s(&r, "role").unwrap_or_default()), r)).collect();
     let mut out = Vec::new();
     for f in rows(doc, "fields").into_iter().filter(|f| document::document_no(f) == document_no) {
@@ -496,8 +510,12 @@ pub fn stamps(doc: &Doc, document_no: usize) -> std::result::Result<Vec<Stamp>, 
             // (the certificate lists it).
             Some("Radio") => value.is_some().then_some(Mark::Check),
             Some("Attachment") => None,
-            // A value is stamped as typed (a value the PDF's fonts cannot show waits for an embedded font).
-            _ => value.map(|v| Mark::Text(v.to_string())),
+            // A value is stamped as typed; one the PDF's fonts cannot show as the PDF service printed it.
+            _ => match crate::id(&f, "id").and_then(|r| drawn.get(&r)) {
+                Some(bytes) => Some(Mark::Page(bytes.clone())),
+                None if s(&f, "value_file").is_some() => return Err("a value's printed form is missing".into()),
+                None => value.map(|v| Mark::Text(v.to_string())),
+            },
         };
         let mut rect = (coord(&f, "x"), coord(&f, "y"), coord(&f, "width"), coord(&f, "height"));
         if s(&f, "field_type") == Some("Radio") {
@@ -789,7 +807,7 @@ mod tests {
             {"id": "n", "role": "Client", "field_type": "Number", "page": 1, "x": 10, "y": 70, "width": 100, "height": 20, "value": "7"},
             {"id": "att", "label": "ID card", "role": "Client", "field_type": "Attachment", "page": 1, "x": 10, "y": 100, "width": 100, "height": 20, "value": "f1"},
         ]));
-        let stamps = stamps(&doc, 1).unwrap();
+        let stamps = stamps(&doc, 1, &HashMap::new()).unwrap();
         assert_eq!(stamps.len(), 3, "the attachment has no stamp");
         assert!(matches!(stamps[0].mark, Mark::Check) && (stamps[0].x, stamps[0].width) == (60.0, 14.0), "the chosen box carries the tick");
         assert!(matches!(&stamps[1].mark, Mark::Text(t) if t == "Pro") && matches!(&stamps[2].mark, Mark::Text(t) if t == "7"));
@@ -801,6 +819,6 @@ mod tests {
     }
 
     fn stamps_of(doc: &Doc) -> Vec<Stamp> {
-        stamps(doc, 1).unwrap()
+        stamps(doc, 1, &HashMap::new()).unwrap()
     }
 }
