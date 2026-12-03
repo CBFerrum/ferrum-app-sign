@@ -478,10 +478,10 @@ pub fn each(pdf: &[u8]) -> Vec<Checked> {
         let Some(open) = pdf[at..].iter().position(|b| *b == b'[').map(|p| at + p) else { break };
         let Some(close) = pdf[open..].iter().position(|b| *b == b']').map(|p| open + p) else { break };
         let nums: Vec<usize> = std::str::from_utf8(&pdf[open + 1..close]).unwrap_or_default().split_whitespace().filter_map(|n| n.parse().ok()).collect();
-        if let [0, _, c, d] = nums[..] {
-            if let Some(end) = c.checked_add(d).filter(|e| *e <= pdf.len() && !ends.contains(e)) {
-                ends.push(end);
-            }
+        if let [0, _, c, d] = nums[..]
+            && let Some(end) = c.checked_add(d).filter(|e| *e <= pdf.len() && !ends.contains(e))
+        {
+            ends.push(end);
         }
     }
     ends.sort_unstable();

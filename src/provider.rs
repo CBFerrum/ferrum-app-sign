@@ -233,10 +233,10 @@ pub fn email_of(cert: &Certificate) -> Option<String> {
     use x509_cert::ext::pkix::SubjectAltName;
     use x509_cert::ext::pkix::name::GeneralName;
     let alt = cert.tbs_certificate.extensions.iter().flatten().find(|e| e.extn_id.to_string() == "2.5.29.17");
-    if let Some(SubjectAltName(names)) = alt.and_then(|e| SubjectAltName::from_der(e.extn_value.as_bytes()).ok()) {
-        if let Some(GeneralName::Rfc822Name(m)) = names.iter().find(|n| matches!(n, GeneralName::Rfc822Name(_))) {
-            return Some(m.to_string());
-        }
+    if let Some(SubjectAltName(names)) = alt.and_then(|e| SubjectAltName::from_der(e.extn_value.as_bytes()).ok())
+        && let Some(GeneralName::Rfc822Name(m)) = names.iter().find(|n| matches!(n, GeneralName::Rfc822Name(_)))
+    {
+        return Some(m.to_string());
     }
     attribute(cert, "1.2.840.113549.1.9.1")
 }
