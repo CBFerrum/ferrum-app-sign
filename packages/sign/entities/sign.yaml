@@ -157,6 +157,7 @@
     - {name: delivery, type: select, options: [Email, Link, In Person], default: Email, in_list: true,
        description: "Email: their link is mailed. Link: nothing is mailed; the app that asked opens the signing page for them with a link that lasts minutes (Signing Link). In Person: a person signed in at the screen hosts it on their device, saying they checked who signs"}
     - {name: hosted_by, type: email, read_only: true, no_copy: true, description: "In Person: who hosted the signing on their device"}
+    - {name: return_url, type: data, max_length: 2000, read_only: true, hidden: true, no_copy: true}
     - {name: access_code_hash, type: data, read_only: true, hidden: true, no_copy: true}
     - {name: status, type: select, options: [Waiting, Sent, Viewed, Signed, Declined, Not Needed], default: Waiting, read_only: true, no_copy: true, in_list: true}
     - {name: identity_verified_at, type: datetime, read_only: true, no_copy: true}
@@ -301,6 +302,7 @@
         - {name: minutes, type: int, label: Minutes, description: "How long the link opens their page: 1 to 60 (default 15), never past the request's expiry"}
         - {name: embed, type: check, label: In a Frame, description: "The page is shown framed on a site the workspace allows (Sign Settings, Allow Embedding)"}
         - {name: checked_identity, type: check, label: I Checked Who Is Signing, description: "In Person: the host confirms they checked the signer is who the request names"}
+        - {name: return_url, type: data, label: Return Address, description: "Where the signer's page sends them after they sign or decline: an https address on one of this workspace's own hosts"}
       contract:
         effect: transactional_action
         retention_days: 1

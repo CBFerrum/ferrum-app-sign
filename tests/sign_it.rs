@@ -1729,6 +1729,50 @@ async fn link_delivery() {
 }
 
 /// A session computed from the documented format, independently of Sign's code.
+#[test]
+fn a_signing_link_carries_a_return_address_of_this_workspace() {
+    run(return_address());
+}
+
+/// sign-return-url: the app that opens a signer's page may name where the page sends them when they are done: only an https
+/// address of this workspace's own. The page answers it; a link issued without one clears it.
+async fn return_address() {
+    use ferrum_kernel::capability::Invocation;
+    let t = boot(KernelSettings { public_url: Some("https://erp.acme.test".into()), ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let draft = json!({"title": "Back", "document": t.upload(&asha, "b.pdf", &contract_pdf("Back")).await,
+        "signers": [{"role": "Guest", "name": "Gil", "email": "gil@guest.test", "delivery": "Link"}],
+        "fields": [field("Guest", "Signature", "G", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(draft)).await.unwrap());
+    t.action(&asha, id, "send", json!({})).await;
+    let ask = |back: Option<&str>, key: &str| {
+        let mut params = json!({"signer": "Guest", "minutes": 10});
+        if let Some(b) = back {
+            params["return_url"] = json!(b);
+        }
+        Invocation::new("sign.sign_request.signing_link", json!({"id": id, "params": params})).key(key)
+    };
+    let page = |url: String| {
+        let (t, acme) = (&t, &acme);
+        async move {
+            let (path, session) = url.split_once("?e=").unwrap();
+            let token = path.rsplit('/').next().unwrap().to_string();
+            let r = t.site_with(acme, "GET", &format!("/signing/{token}"), &[("x-sign-session", session)], vec![]).await.expect("the page opens");
+            serde_json::from_slice::<Value>(&r.body).unwrap()
+        }
+    };
+    let back = "https://erp.acme.test/forms/f/x?signed=1";
+    let given = t.k.invoke(&asha, ask(Some(back), "back:1")).await.expect("a link with a return address").result;
+    assert_eq!(page(given["url"].as_str().unwrap().to_string()).await["return_url"], json!(back));
+    for (bad, key) in [("https://evil.test/x", "back:2"), ("http://erp.acme.test/x", "back:3")] {
+        let m = refused(t.k.invoke(&asha, ask(Some(bad), key)).await, "invalid");
+        assert!(m.contains("the signer is sent back only to an https address of this workspace"), "{bad}: {m}");
+    }
+    let plain = t.k.invoke(&asha, ask(None, "back:4")).await.expect("a link without one").result;
+    assert_eq!(page(plain["url"].as_str().unwrap().to_string()).await["return_url"], Value::Null, "a link issued without it clears it");
+}
+
 fn session_for(key: &[u8], tenant: Uuid, signer: Uuid, email: &str, expires: i64) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
     for part in [b"ferrum-sign/session/v1".as_slice(), tenant.as_bytes(), signer.as_bytes(), email.as_bytes(), &expires.to_be_bytes()] {

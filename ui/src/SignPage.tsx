@@ -33,6 +33,7 @@ import {
   problemsOf,
   progress,
   type Reached,
+  sendBack,
   sentence,
   signBody,
   type SigningField,
@@ -77,9 +78,18 @@ export function SigningPage() {
   // Framed on a site the workspace allowed (`?embed=1`): tell the site when the signer is done, whichever way. The page
   // says nothing else; the app that opened it learns the outcome from Sign's events.
   const embedded = useMemo(() => new URLSearchParams(window.location.search).get("embed") === "1", []);
+  // Not framed, the app that opened the page may have named where the signer goes back to when they are done.
+  const returnUrl = useRef<string | null>(null);
   useEffect(() => {
-    if (!embedded || (phase.kind !== "signed" && phase.kind !== "declined")) return;
-    (window as { ferrum?: { embedDone?: () => void } }).ferrum?.embedDone?.();
+    if (phase.kind === "ready") returnUrl.current = phase.view.return_url ?? null;
+  }, [phase]);
+  useEffect(() => {
+    if (phase.kind !== "signed" && phase.kind !== "declined") return;
+    if (embedded) {
+      (window as { ferrum?: { embedDone?: () => void } }).ferrum?.embedDone?.();
+      return;
+    }
+    return sendBack(returnUrl.current, embedded, (url) => window.location.assign(url));
   }, [embedded, phase.kind]);
 
   // No session goes along: the link is the signer's whole credential.

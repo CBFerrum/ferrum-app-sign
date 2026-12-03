@@ -422,6 +422,14 @@ async fn signing_link(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result
         None | Some(Value::Null) => 15,
         Some(v) => v.as_i64().filter(|m| (1..=60).contains(m)).ok_or_else(|| Error::field("minutes", "1 to 60"))?,
     };
+    // Where the page sends the signer when they are done: only an https address of this workspace's own.
+    let return_url = match params.get("return_url").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+        Some(u) => {
+            return_url_ok(k, ctx.tenant, u).await?;
+            Some(u.to_string())
+        }
+        None => None,
+    };
     let embed = params.get("embed").and_then(Value::as_bool).unwrap_or(false);
     if embed && k.embedders(ctx.tenant, "sign/s").await?.is_empty() {
         return Err(Error::field("embed", "no site may frame the signing page: allow one first (Sign Settings, Allow Embedding)"));
@@ -437,6 +445,8 @@ async fn signing_link(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result
         }
         set_signer(k, &elevated(ctx), hc.tx, doc_id(&sg)?, json!({"hosted_by": ctx.email.to_lowercase()})).await?;
     }
+    // Each link issued replaces the address (one issued without it clears it).
+    set_signer(k, &elevated(ctx), hc.tx, doc_id(&sg)?, json!({"return_url": return_url})).await?;
     let out = Outbox::load(k, ctx, hc.tx).await?;
     let (url, until) = out.session_link(doc, &sg, minutes, embed)?;
     let detail = match in_person {
@@ -445,6 +455,22 @@ async fn signing_link(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result
     };
     event::record(k, &elevated(ctx), hc.tx, doc, Entry::new("Link Issued", &ctx.email).signer(&sg).details(detail)).await?;
     Ok(json!({"url": url, "expires_at": ts(until)}))
+}
+
+/// A return address of this workspace's own: https, at most 2000 characters, on the public address's host or one the
+/// workspace holds (Payments' rule).
+async fn return_url_ok(k: &Kernel, tenant: Uuid, url: &str) -> Result<()> {
+    let refuse = || Error::field("return_url", "the signer is sent back only to an https address of this workspace");
+    if url.len() > 2000 {
+        return Err(refuse());
+    }
+    let host = url.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#']).next()).filter(|h| !h.is_empty() && !h.contains('@')).ok_or_else(refuse)?;
+    let host = host.split(':').next().unwrap_or_default().to_lowercase();
+    let public = k.settings.public_url.as_deref().and_then(|u| u.split("://").nth(1)).and_then(|r| r.split(['/', ':']).next()).map(str::to_lowercase);
+    if public.as_deref() == Some(host.as_str()) || k.tenant_for_host(&host).await? == Some(tenant) {
+        return Ok(());
+    }
+    Err(refuse())
 }
 
 /// Sends the invitation again: to everyone whose turn it is, or to one signer (`signer`: a row

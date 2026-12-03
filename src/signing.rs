@@ -306,6 +306,9 @@ pub async fn view(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Resu
                 "next": if o.signer.get("identity_verified_at").is_none_or(Value::is_null) { 1 } else { 2 },
             })),
             "can_reassign": crate::b(r, "allow_reassign"),
+            // Where the page sends the signer when they are done: given with a link the app that opened the page asked for,
+            // never for a mailed link.
+            "return_url": notice::linked(&o.signer).then(|| s(&o.signer, "return_url")).flatten(),
             // The workspace's own words, or null: the page shows Sign's sentence in the signer's language.
             "consent": settings.consent_text,
             "brand": brand,
