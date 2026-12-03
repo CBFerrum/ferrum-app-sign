@@ -275,6 +275,17 @@ fn same_person(signer: &Doc, email: Option<&str>, phone: Option<&str>) -> bool {
         || phone.zip(s(signer, "phone")).is_some_and(|(a, b)| !digits(a).is_empty() && digits(a) == digits(b))
 }
 
+/// Whether the identity number on the signer (put there by the sender) is the one the certificate's subject carries as its
+/// serial number: both present, at least 5 characters, equal with whitespace removed and ASCII upper-cased. The number is
+/// covered by the chain check to the workspace's trust anchor.
+fn same_number(signer: &Doc, number: Option<&str>) -> bool {
+    let norm = |v: &str| v.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
+    match (s(signer, "identity_number").map(norm), number.map(norm)) {
+        (Some(a), Some(b)) => a.chars().count() >= 5 && a == b,
+        _ => false,
+    }
+}
+
 fn since_epoch() -> std::time::Duration {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
 }
@@ -672,8 +683,9 @@ async fn identified(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Prov
     let access = access_token(k, sys, provider, code, verifier, redirect_uri).await?;
     let secrets = [access.clone()];
     let mut values = json!({"identity_verified_at": ts(now()), "identity_channel": "provider"});
-    // Who the provider confirmed, to be matched with the signer: an e-mail address, a phone number.
-    let (subject, reference, assurance, email, phone, qualified) = if provider.role == "signing" {
+    // Who the provider confirmed, to be matched with the signer: an e-mail address, a phone number, or (a certificate) the
+    // subject's serial number.
+    let (subject, reference, assurance, email, phone, number, qualified) = if provider.role == "signing" {
         let creds = call(k, sys, &provider.name, "credentials", json!({"access_token": access}), None, &secrets).await?;
         let credential = creds.get("credential").and_then(Value::as_str).ok_or_else(|| Error::invalid("the service named no signing credential"))?.to_string();
         let chain = parse_chain(creds.get("chain").unwrap_or(&Value::Null)).map_err(Error::invalid)?;
@@ -689,13 +701,13 @@ async fn identified(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Prov
         values["certificate_chain"] = json!(pem);
         let subject = attribute(&chain[0], "2.5.4.3").unwrap_or_else(|| leaf.subject.to_string());
         let level = if qualified { "qualified" } else { "advanced" };
-        (subject, credential, Some(level.to_string()), email_of(&chain[0]), None, Some(qualified))
+        (subject, credential, Some(level.to_string()), email_of(&chain[0]), None, attribute(&chain[0], "2.5.4.5"), Some(qualified))
     } else {
         let who = call(k, sys, &provider.name, "userinfo", json!({"access_token": access}), None, &secrets).await?;
         let subject = who.get("subject").and_then(Value::as_str).ok_or_else(|| Error::invalid("the provider named nobody"))?.to_string();
         let reference = who.get("reference").and_then(Value::as_str).map_or_else(|| subject.clone(), str::to_string);
         let assurance = who.get("assurance").and_then(Value::as_str).map(str::to_string).or_else(|| provider.assurance.clone());
-        (subject, reference, assurance, verified_claim(&who, "email", "email_verified"), verified_claim(&who, "phone", "phone_verified"), None)
+        (subject, reference, assurance, verified_claim(&who, "email", "email_verified"), verified_claim(&who, "phone", "phone_verified"), None, None)
     };
     values["provider_subject"] = json!(crate::clean(&subject, 500));
     values["provider_reference"] = json!(crate::clean(&reference, 200));
@@ -704,10 +716,18 @@ async fn identified(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Prov
         let mut tx = k.db.tenant_tx(sys.tenant).await?;
         let request = crate::lock_request(k, sys, &mut tx, rid).await?;
         let signer = at_turn(&request, sid)?;
-        // The person the provider confirmed must be the one this link was sent to.
-        if !same_person(&signer, email.as_deref(), phone.as_deref()) {
-            let said = email.as_deref().or(phone.as_deref()).unwrap_or("no e-mail address or phone number");
-            return Err(Error::Forbidden(format!("{} confirmed {}, not the person this link was sent to", provider.name, crate::clean(said, 200))));
+        // The person the provider confirmed must be the one this link was sent to: by address or phone, or by the identity
+        // number the sender gave and the certificate carries.
+        let by_person = same_person(&signer, email.as_deref(), phone.as_deref());
+        let by_number = !by_person && same_number(&signer, number.as_deref());
+        if !by_person && !by_number {
+            let said = match (email.as_deref(), phone.as_deref(), number.as_deref()) {
+                (Some(e), _, _) => e.to_string(),
+                (None, Some(p), _) => p.to_string(),
+                (None, None, Some(n)) => format!("the identity number {n}"),
+                _ => "no e-mail address, phone number or identity number".to_string(),
+            };
+            return Err(Error::Forbidden(format!("{} confirmed {}, not the person this link was sent to", provider.name, crate::clean(&said, 200))));
         }
         if s(&request, "signature_level") == Some("Qualified") && qualified == Some(false) {
             return Err(Error::Forbidden(format!(
@@ -719,7 +739,13 @@ async fn identified(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Prov
             signer.get("identity_verified_at").is_some_and(|v| !v.is_null()) && s(&signer, "provider_reference") == values["provider_reference"].as_str();
         if !done {
             set_signer(k, sys, &mut tx, sid, values.clone()).await?;
-            let detail = format!("{} ({}, {})", provider.name, assurance.as_deref().unwrap_or("no level given"), crate::clean(&subject, 300));
+            let detail = format!(
+                "{} ({}, {}){}",
+                provider.name,
+                assurance.as_deref().unwrap_or("no level given"),
+                crate::clean(&subject, 300),
+                if by_number { ", matched by identity number" } else { "" }
+            );
             let actor = s(&signer, "email").unwrap_or_default().to_string();
             event::record(k, sys, &mut tx, &request, Entry::new("Identity Verified", &actor).signer(&signer).details(detail)).await?;
         }

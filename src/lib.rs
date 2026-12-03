@@ -112,6 +112,20 @@ pub fn made_signer(authority: &(String, String), name: &str, email: &str) -> (St
     (key.pem().expect("a key"), cert.to_pem(x509_cert::der::pem::LineEnding::LF).expect("a certificate"))
 }
 
+/// A signer's key and certificate as [`made_signer`], with no e-mail address: the subject carries `number` as its serial
+/// number (OID 2.5.4.5), as a qualified certificate for a natural person does. For tests.
+#[doc(hidden)]
+pub fn made_numbered_signer(authority: &(String, String), name: &str, number: &str) -> (String, String) {
+    use std::str::FromStr;
+    use x509_cert::der::{DecodePem, EncodePem};
+    let ca_key = seal_key::Key::parse(&authority.0).expect("the authority's key");
+    let ca = x509_cert::Certificate::from_pem(authority.1.as_bytes()).expect("the authority's certificate");
+    let key = seal_key::Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
+    let subject = x509_cert::name::Name::from_str(&format!("CN={name},2.5.4.5={number}")).expect("a name");
+    let cert = seal_key::issue_as(&key, subject, Some((&ca_key, &ca)), false, None, &[]).expect("a certificate");
+    (key.pem().expect("a key"), cert.to_pem(x509_cert::der::pem::LineEnding::LF).expect("a certificate"))
+}
+
 /// Each signature of a PDF, oldest first: whether it checks over its own revision, and its certificate's subject. For
 /// tests.
 #[doc(hidden)]

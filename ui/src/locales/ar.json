@@ -478,5 +478,7 @@
   "It was not confirmed. You can try again.": "لم يتم التأكيد. يمكنك المحاولة مرة أخرى.",
   "It could not be reached. Try again in a moment.": "تعذّر الوصول إليه. حاول مرة أخرى بعد قليل.",
   "That took too long, or the document changed meanwhile. Start again.": "استغرق ذلك وقتًا طويلًا، أو تغيّر المستند في الأثناء. ابدأ من جديد.",
-  "A digital signature made with your own certificate through {name}.": "توقيع رقمي يُنشأ بشهادتك الخاصة عبر {name}."
+  "A digital signature made with your own certificate through {name}.": "توقيع رقمي يُنشأ بشهادتك الخاصة عبر {name}.",
+  "Identity number on their certificate (optional)": "رقم الهوية على شهادتهم (اختياري)",
+  "For signers whose certificate names no e-mail address": "للموقّعين الذين لا تذكر شهاداتهم عنوان بريد إلكتروني"
 }

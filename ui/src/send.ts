@@ -20,6 +20,8 @@ export interface SignerDraft {
   hasCode: boolean;
   /** A mailed link, or hosted here in person (a page another app opens is set by that app). */
   delivery: Delivery;
+  /** Advanced and Qualified: the identity number on their certificate (for one that names no e-mail address). */
+  identityNumber?: string;
 }
 
 export interface Draft {
@@ -47,6 +49,7 @@ export const draftOf = (r: SignRequest): Draft => ({
     accessCode: "",
     hasCode: !!s.access_code_hash,
     delivery: s.delivery ?? "Email",
+    ...(s.identity_number ? { identityNumber: s.identity_number } : {}),
   })),
   boxes: toBoxes(r.fields ?? []),
 });
@@ -64,6 +67,8 @@ export const bodyOf = (d: Draft) => ({
     email: s.email.trim() || null,
     signing_order: s.signing_order,
     delivery: s.delivery,
+    // Sent once there is one, or once it was edited (cleared: null).
+    ...(s.identityNumber !== undefined ? { identity_number: s.identityNumber.trim() || null } : {}),
     ...(s.accessCode ? { access_code: s.accessCode } : {}),
   })),
   fields: toRows(d.boxes),

@@ -26,6 +26,8 @@ export interface Signer {
   /** How they get to their page: a mailed link, a page another app opens, or hosted here in person. */
   delivery?: Delivery | null;
   hosted_by?: string | null;
+  /** Advanced and Qualified: the serial number the signer's certificate carries, for a certificate that names no address. */
+  identity_number?: string | null;
 }
 
 export type Delivery = "Email" | "Link" | "In Person";

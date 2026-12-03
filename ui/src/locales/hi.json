@@ -478,5 +478,7 @@
   "It was not confirmed. You can try again.": "इसकी पुष्टि नहीं हुई। आप फिर से कोशिश कर सकते हैं।",
   "It could not be reached. Try again in a moment.": "उस तक पहुँचा नहीं जा सका। थोड़ी देर में फिर कोशिश करें।",
   "That took too long, or the document changed meanwhile. Start again.": "इसमें बहुत देर लगी, या इस बीच दस्तावेज़ बदल गया। फिर से शुरू करें।",
-  "A digital signature made with your own certificate through {name}.": "{name} के माध्यम से आपके अपने प्रमाणपत्र से बना डिजिटल हस्ताक्षर।"
+  "A digital signature made with your own certificate through {name}.": "{name} के माध्यम से आपके अपने प्रमाणपत्र से बना डिजिटल हस्ताक्षर।",
+  "Identity number on their certificate (optional)": "उनके प्रमाणपत्र पर पहचान संख्या (वैकल्पिक)",
+  "For signers whose certificate names no e-mail address": "उन हस्ताक्षरकर्ताओं के लिए जिनके प्रमाणपत्र में कोई ईमेल पता नहीं है"
 }

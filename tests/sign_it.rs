@@ -3152,6 +3152,86 @@ async fn prepare_limited() {
     assert!(step["redirect"].is_string(), "{step}");
 }
 
+/// sign-matcher: a Qualified request for Ana whose identity number on the request is `number` (none when `None`), sent;
+/// the stand-in service acts for a certificate with no e-mail address whose subject carries PNOEE-38001085718. Answers the
+/// request, Ana's link and the signers' table.
+async fn numbered(t: &T, acme: &Tenant, asha: &Ctx, number: Option<&str>) -> (Uuid, String, String) {
+    use p256::pkcs8::DecodePrivateKey;
+    use x509_cert::der::{DecodePem, Encode};
+    let (seen, authority, _) = providers(t, acme).await;
+    let mut ana = json!({"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1});
+    if let Some(n) = number {
+        ana["identity_number"] = json!(n);
+    }
+    let d = json!({"title": "Numbered", "document": t.upload(asha, "n.pdf", &contract_pdf("Numbered")).await, "signature_level": "Qualified",
+        "signing_provider": "qtsp", "signers": [ana], "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(asha, id, "send", json!({})).await;
+    let (key, cert) = ferrum_app_sign::made_numbered_signer(&authority, "Ana Alves", "PNOEE-38001085718");
+    act(
+        &seen,
+        &Person {
+            key: p256::ecdsa::SigningKey::from_pkcs8_pem(&key).unwrap(),
+            cert: x509_cert::Certificate::from_pem(cert.as_bytes()).unwrap().to_der().unwrap(),
+            email: String::new(),
+        },
+    );
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    (id, token_of(sent["signers"][0]["url"].as_str().unwrap()), signers)
+}
+
+#[test]
+fn a_certificate_without_an_address_matches_by_identity_number() {
+    run(matched_by_number());
+}
+
+/// sign-matcher: the certificate names no e-mail address; its subject's serial number is the identity number the sender
+/// gave (written in another case, with a space): Ana is confirmed, and the trail says how.
+async fn matched_by_number() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (id, ana, _) = numbered(&t, &acme, &asha, Some("pnoee-38001085718 ")).await;
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
+    let details = event_details(&t, &acme, id, "Identity Verified").await;
+    assert!(details.ends_with("matched by identity number"), "{details}");
+}
+
+#[test]
+fn another_identity_number_is_refused_and_counted() {
+    run(another_number());
+}
+
+/// sign-matcher: the certificate carries another identity number than the one the sender gave: refused, on the trail with
+/// the number the certificate carries, and counted as a failed attempt.
+async fn another_number() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (id, ana, signers) = numbered(&t, &acme, &asha, Some("PNOEE-49002124277")).await;
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=refused"), "another person's number");
+    let why = event_details(&t, &acme, id, "Provider Refused").await;
+    assert!(why.contains("confirmed the identity number PNOEE-38001085718, not the person this link was sent to"), "{why}");
+    let failed: i64 = t.scalar(&acme, &format!("select coalesce(failed_attempts, 0)::bigint from {signers} where tenant_id = $1 and parent_id = $2"), id).await;
+    assert_eq!(failed, 1, "counted towards the lockout");
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 0);
+}
+
+#[test]
+fn no_number_on_the_signer_never_matches_by_number() {
+    run(no_number());
+}
+
+/// sign-matcher: without an identity number on the signer, a certificate with a number and no address matches nobody.
+async fn no_number() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (id, ana, _) = numbered(&t, &acme, &asha, None).await;
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=refused"), "no number given, none matches");
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 0);
+}
+
 #[test]
 fn two_digital_signers_of_one_order_both_end_up_in_the_document() {
     run(same_order());

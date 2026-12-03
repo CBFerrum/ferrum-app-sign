@@ -203,7 +203,9 @@ function Prepare({ request, step }: { request: SignRequest; step: StepId }) {
       )}
       {error && <Alert tone="error">{isolate(error)}</Alert>}
 
-      {step === "signers" && <SignersStep draft={draft} apply={apply} rows={rows} problems={problems} />}
+      {step === "signers" && (
+        <SignersStep draft={draft} apply={apply} rows={rows} problems={problems} digital={request.signature_level === "Advanced" || request.signature_level === "Qualified"} />
+      )}
       {step === "fields" && docs.length > 1 && (
         <div role="tablist" aria-label={t("Documents")} className="row" style={{ marginBottom: 8 }}>
           {docs.map((d) => (
@@ -253,7 +255,20 @@ function Prepare({ request, step }: { request: SignRequest; step: StepId }) {
 
 const rowMessage = (rows: FieldError[], table: string, i: number, field: string) => rows.find((r) => r.row?.[0] === table && r.row[1] === i && r.field === field)?.message;
 
-export function SignersStep({ draft, apply, rows, problems }: { draft: Draft; apply: (c: (d: Draft) => Draft) => void; rows: FieldError[]; problems: Problem[] }) {
+export function SignersStep({
+  draft,
+  apply,
+  rows,
+  problems,
+  digital = false,
+}: {
+  draft: Draft;
+  apply: (c: (d: Draft) => Draft) => void;
+  rows: FieldError[];
+  problems: Problem[];
+  /** Advanced or Qualified: each signer may carry the identity number on their certificate. */
+  digital?: boolean;
+}) {
   const inTurn = draft.signing_mode === "Sequential";
   const remove = async (s: SignerDraft) => {
     const boxes = draft.boxes.filter((b) => b.role.trim().toLowerCase() === s.role.trim().toLowerCase()).length;
@@ -331,6 +346,16 @@ export function SignersStep({ draft, apply, rows, problems }: { draft: Draft; ap
                 >
                   <input id={`s-code-${i}`} className="input" value={s.accessCode} autoComplete="off" minLength={4} maxLength={64} onChange={(e) => apply((d) => editSigner(d, s.key, { accessCode: e.target.value }))} />
                 </Field>
+                {digital && (
+                  <Field
+                    label={t("Identity number on their certificate (optional)")}
+                    htmlFor={`s-idno-${i}`}
+                    hint={t("For signers whose certificate names no e-mail address")}
+                    error={rowMessage(rows, "signers", i, "identity_number")}
+                  >
+                    <input id={`s-idno-${i}`} className="input" value={s.identityNumber ?? ""} maxLength={64} autoComplete="off" onChange={(e) => apply((d) => editSigner(d, s.key, { identityNumber: e.target.value }))} />
+                  </Field>
+                )}
                 {s.delivery !== "Link" && (
                   <Field label={t("How they sign")} htmlFor={`s-delivery-${i}`} hint={s.delivery === "In Person" ? t("You open their page here when they are with you, after checking who they are.") : t("Their link is emailed to them.")}>
                     <select id={`s-delivery-${i}`} className="input" value={s.delivery} onChange={(e) => apply((d) => editSigner(d, s.key, { delivery: e.target.value as "Email" | "In Person" }))}>

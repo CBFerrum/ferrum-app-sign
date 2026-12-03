@@ -151,6 +151,7 @@
     - {name: action, type: select, options: [Sign, Receive a Copy], default: Sign, in_list: true, description: "A recipient who receives a copy signs nothing and gets the signed PDF when everyone has signed"}
     - {name: signing_group, type: data, max_length: 60, description: "Signers with the same group: any one of them signs for all of them"}
     - {name: phone, type: phone, description: "For a code sent by text message"}
+    - {name: identity_number, type: data, max_length: 64, description: "Advanced and Qualified: the identifier the signer's certificate carries as its subject's serial number (for example PNOEE-38001085718). When set, a certificate with this number is the signer's, whatever address it names"}
     - {name: verify_identity, type: select, options: [As Request, None, Email Code, Text Code, Provider], default: As Request,
        description: "Before signing, the signer confirms a one-time code sent to their e-mail address or phone, or signs in with the request's identity provider (As Request: the request's setting)"}
     - {name: access_code, type: data, max_length: 64, description: "Optional code the signer must also enter (tell them separately); kept only as a hash"}
