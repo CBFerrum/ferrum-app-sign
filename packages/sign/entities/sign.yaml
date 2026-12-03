@@ -200,7 +200,7 @@
   numbering: {template: "SIGN-{YYYY}-{seq:5}"}
   search_fields: [document_name, reference_id]
   description: "A PDF sent to one or more signers, in order or in parallel. Each signer gets a secure link; when the last one signs, the values are stamped onto the PDF, an audit certificate page is appended and the sealed PDF is kept with its SHA-256."
-  agent: {money: false, decides: [verify_identity, allow_reassign], sends: false, external: [create, update]}
+  agent: {money: false, decides: [verify_identity, allow_reassign, signature_level, signing_provider, identity_provider], sends: false, external: [create, update]}
   fields:
     - {name: title, type: data, required: true, max_length: 200, in_list: true}
     - {name: status, type: select, options: [Draft, Sent, In Progress, Completed, Declined, Expired, Voided], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
