@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.0
+
+Needs the same platform as 0.6.2. Package `sign` 0.3.7 (new fields on SignRequest and its signers, a Provider check and a
+Provider Refused event among the options, two connection templates: a remote signing service and an identity provider). New direct dependency `rsa` 0.9, used only to VERIFY a
+signing service's RSA signatures (the platform's lock already holds it; Sign's own keys stay P-256/P-384); `sha2` gains its `oid`
+feature. Interface rebuilt (`ui/dist`).
+
+- **Advanced and Qualified signatures.** A request's Signature Level may be Advanced or Qualified, through a remote signing service
+  connection (Cloud Signature Consortium API v2). Each signer, in order, first confirms who they are with the service (their
+  certificate is recorded), then approves the signature of their own revision of the document: Sign prepares the revision, the
+  service signs its hash, Sign checks the signature with the signer's certificate and the whole file with it before the revision
+  becomes the working document. A late, repeated or stale return applies nothing. The finished document stays as signed; the
+  certificate of completion is a separate file under the workspace's seal.
+- **Identity through a provider.** A signer whose check is Provider is confirmed by an OpenID Connect provider before they sign;
+  the provider's name, level and the person it named are on the trail and the certificate. Refusals by a provider count towards
+  the signer's lockout, as wrong codes do.
+- **Text in any script.** A typed signature or a value the PDF's standard fonts cannot show is stamped as the signer's browser drew
+  it, and the text is kept.
+- **What kind of signature this is, said again.** The signer's and the sender's explanation no longer says the PDF carries no
+  certificate (the workspace's seal has been there since 0.6.0), and an Advanced or Qualified request says the signature is the
+  signer's own, made through the trust service.
+- **Seal without a time stamp.** When the time-stamping authority stays out of reach for a day after the last signature, the
+  document is sealed without a time stamp instead of waiting.
+
 ## 0.6.2
 
 The app now says what an agent's calls are (AG-4). Setting or rotating the seal key, allowing embedding, creating a signing link and starting a bulk send stay a person's decision; voiding a request, rotating the key and stopping a bulk send are destructive; creating or changing a signature request is marked as leaving the installation (the signers are mailed). Package 0.3.6. No code or database change.
