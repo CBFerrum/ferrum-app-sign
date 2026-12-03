@@ -2432,9 +2432,10 @@ async fn bulk() {
     assert!(b["recipients"].as_array().unwrap().iter().all(|r| r["signers"].is_null() && r["status"] == json!("Waiting")));
 
     // A deterministic race: two upkeeps both read the row as waiting, then queue on the bulk send's lock, held here until both
-    // are seen blocked (the second queues behind the first, so it counts when what blocks it is blocked here). The first
-    // makes the request; the second finds the row made and makes none.
-    let raced = bulk_of(&asha, vec![person(13)]).await;
+    // are seen blocked (the second queues behind the first, so it counts when what blocks it is blocked here). Two rows, so the
+    // bulk send is still Sending when the second gets the lock: it finds the first row made and makes none, then each row is
+    // made by whichever upkeep locks it first.
+    let raced = bulk_of(&asha, vec![person(13), person(14)]).await;
     start(&asha, raced).await.unwrap();
     let mut hold = t.k.db.tenant_tx(acme.id).await.unwrap();
     let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
@@ -2463,7 +2464,7 @@ async fn bulk() {
     hold.commit().await.unwrap();
     a.await.unwrap().expect("upkeep");
     b.await.unwrap().expect("upkeep");
-    assert_eq!(made(raced).await, 1, "the row is made once");
+    assert_eq!(made(raced).await, 2, "each row is made once");
 }
 
 #[test]
