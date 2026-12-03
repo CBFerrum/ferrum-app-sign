@@ -160,6 +160,18 @@ pub(crate) fn issue(
     ca: bool,
     email: Option<&str>,
 ) -> std::result::Result<Certificate, String> {
+    issue_for(key, common_name, issuer, ca, email, &[])
+}
+
+/// [`issue`], stating the extended key usages `uses` (OIDs) when there are any.
+pub(crate) fn issue_for(
+    key: &Key,
+    common_name: &str,
+    issuer: Option<(&Key, &Certificate)>,
+    ca: bool,
+    email: Option<&str>,
+    uses: &[&str],
+) -> std::result::Result<Certificate, String> {
     use x509_cert::ext::pkix::name::GeneralName;
     use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
     let name = Name::from_str(&format!("CN={}", common_name.replace([',', '+', '=', '\\', '"', '<', '>', ';'], " ")))
@@ -176,6 +188,10 @@ pub(crate) fn issue(
     let mut extensions = vec![ext("2.5.29.15", true, KeyUsage(usage).to_der().map_err(|e| e.to_string())?)?];
     if ca {
         extensions.push(ext("2.5.29.19", true, BasicConstraints { ca: true, path_len_constraint: None }.to_der().map_err(|e| e.to_string())?)?);
+    }
+    if !uses.is_empty() {
+        let eku = x509_cert::ext::pkix::ExtendedKeyUsage(uses.iter().map(|o| ObjectIdentifier::new_unwrap(o)).collect());
+        extensions.push(ext("2.5.29.37", false, eku.to_der().map_err(|e| e.to_string())?)?);
     }
     if let Some(email) = email {
         let alt = SubjectAltName(vec![GeneralName::Rfc822Name(x509_cert::der::asn1::Ia5String::new(email).map_err(|e| e.to_string())?)]);

@@ -170,13 +170,34 @@ impl Provider {
     }
 }
 
-/// Any extended key usage a signing certificate carries is accepted (document-signing purposes vary); its key usage is
-/// checked in [`leaf_for_signing`].
+/// A certificate that states extended key usages must state one that fits signing: document signing (RFC 9336, Microsoft,
+/// Adobe), e-mail protection or any; one for server or client authentication only is refused. None stated is accepted. Its
+/// key usage is checked in [`leaf_for_signing`].
 struct AnyUse;
 
+const SIGNING_USES: [&[u8]; 5] = [
+    &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x24],
+    &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04],
+    &[0x55, 0x1d, 0x25, 0x00],
+    &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0a, 0x03, 0x0c],
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x2f, 0x01, 0x01, 0x05],
+];
+
 impl webpki::ExtendedKeyUsageValidator for AnyUse {
-    fn validate(&self, _: webpki::KeyPurposeIdIter<'_, '_>) -> std::result::Result<(), webpki::Error> {
-        Ok(())
+    fn validate(&self, iter: webpki::KeyPurposeIdIter<'_, '_>) -> std::result::Result<(), webpki::Error> {
+        let mut stated = false;
+        for id in iter {
+            stated = true;
+            if SIGNING_USES.iter().any(|u| id.as_ref().is_ok_and(|id| *id == webpki::KeyPurposeId::new(u))) {
+                return Ok(());
+            }
+        }
+        if !stated {
+            return Ok(());
+        }
+        #[allow(deprecated)]
+        let refused = webpki::Error::RequiredEkuNotFound;
+        Err(refused)
     }
 }
 
@@ -229,6 +250,13 @@ fn attribute(cert: &Certificate, oid: &str) -> Option<String> {
         .flat_map(|rdn| rdn.0.iter())
         .find(|a| a.oid.to_string() == oid)
         .and_then(|a| String::from_utf8(a.value.value().to_vec()).ok())
+}
+
+/// A claim the provider says it verified: only when its `…_verified` claim is `true` (or the text "true"); missing, false
+/// or anything else is not verified.
+fn verified_claim(who: &Value, name: &str, verified: &str) -> Option<String> {
+    let yes = matches!(who.get(verified), Some(Value::Bool(true))) || who.get(verified).and_then(Value::as_str) == Some("true");
+    who.get(name).and_then(Value::as_str).filter(|_| yes).map(str::to_string)
 }
 
 /// Whether what a provider confirmed is the person the link was sent to: the same e-mail address (any case), or the
@@ -643,10 +671,7 @@ async fn identified(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Prov
         let subject = who.get("subject").and_then(Value::as_str).ok_or_else(|| Error::invalid("the provider named nobody"))?.to_string();
         let reference = who.get("reference").and_then(Value::as_str).map_or_else(|| subject.clone(), str::to_string);
         let assurance = who.get("assurance").and_then(Value::as_str).map(str::to_string).or_else(|| provider.assurance.clone());
-        // Only what the provider says it verified.
-        let claim =
-            |name: &str, verified: &str| who.get(name).and_then(Value::as_str).filter(|_| who.get(verified) != Some(&Value::Bool(false))).map(str::to_string);
-        (subject, reference, assurance, claim("email", "email_verified"), claim("phone", "phone_verified"), None)
+        (subject, reference, assurance, verified_claim(&who, "email", "email_verified"), verified_claim(&who, "phone", "phone_verified"), None)
     };
     values["provider_subject"] = json!(crate::clean(&subject, 500));
     values["provider_reference"] = json!(crate::clean(&reference, 200));
@@ -912,6 +937,37 @@ mod tests {
         assert_eq!(Provider::from_description("qtsp", &d).unwrap().verify_chain(&[leaf], since_epoch()), Ok(false), "an anchor not marked qualified");
         d["meta"]["sign"]["trust_anchors"] = json!([]);
         assert!(Provider::from_description("qtsp", &d).unwrap_err().contains("trust_anchors"));
+    }
+
+    #[test]
+    fn a_certificate_stating_only_tls_uses_is_refused() {
+        let ca = authority();
+        let mut d = described("https://qtsp.example/a");
+        d["meta"]["sign"]["trust_anchors"] = json!([{"pem": ca.1.to_pem(x509_cert::der::pem::LineEnding::LF).unwrap(), "qualified": true}]);
+        let p = Provider::from_description("qtsp", &d).unwrap();
+        let key = Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
+        let with = |uses: &[&str]| crate::seal_key::issue_for(&key, "Ana", Some((&ca.0, &ca.1)), false, Some("ana@client.test"), uses).unwrap();
+        assert!(p.verify_chain(&[with(&["1.3.6.1.5.5.7.3.1", "1.3.6.1.5.5.7.3.2"])], since_epoch()).is_err(), "server and client authentication only");
+        assert!(p.verify_chain(&[with(&["1.3.6.1.5.5.7.3.1", "1.3.6.1.5.5.7.3.36"])], since_epoch()).is_ok(), "document signing among them");
+        assert!(p.verify_chain(&[with(&["1.3.6.1.5.5.7.3.4"])], since_epoch()).is_ok(), "e-mail protection");
+        assert!(p.verify_chain(&[with(&[])], since_epoch()).is_ok(), "none stated");
+    }
+
+    #[test]
+    fn only_a_claim_the_provider_says_it_verified_counts() {
+        let who = |v: Value| {
+            let mut w = json!({"email": "ana@client.test"});
+            if !v.is_null() {
+                w["email_verified"] = v;
+            }
+            verified_claim(&w, "email", "email_verified")
+        };
+        assert_eq!(who(json!(true)).as_deref(), Some("ana@client.test"), "true");
+        assert_eq!(who(json!("true")).as_deref(), Some("ana@client.test"), "the text true");
+        assert_eq!(who(Value::Null), None, "missing");
+        assert_eq!(who(json!(false)), None, "false");
+        assert_eq!(who(json!("false")), None, "the text false");
+        assert_eq!(who(json!(1)), None, "anything else");
     }
 
     #[test]

@@ -2627,6 +2627,8 @@ struct Seen {
     cert: Vec<u8>,
     key: Option<p256::ecdsa::SigningKey>,
     email: String,
+    /// What `userinfo` says of the address: `email_verified` true unless set (null leaves it out).
+    verified_as: Option<Value>,
 }
 
 /// A remote signing service (Cloud Signature Consortium API v2) and an OpenID Connect provider standing in on one local
@@ -2679,7 +2681,16 @@ async fn stand_in() -> (String, Arc<Mutex<Seen>>) {
                 kept.lock().unwrap().signed += 1;
                 json!({"signatures": [STANDARD.encode(sig.to_der().as_bytes())]})
             } else if path.ends_with("/userinfo") {
-                json!({"sub": "person-42", "name": "Ivy Identity", "email": kept.lock().unwrap().email.clone(), "email_verified": true})
+                {
+                    let k = kept.lock().unwrap();
+                    let mut who = json!({"sub": "person-42", "name": "Ivy Identity", "email": k.email.clone(), "email_verified": true});
+                    match &k.verified_as {
+                        Some(Value::Null) => drop(who.as_object_mut().unwrap().remove("email_verified")),
+                        Some(v) => who["email_verified"] = v.clone(),
+                        None => {}
+                    }
+                    who
+                }
             } else {
                 json!({"error": "not here"})
             };
@@ -3132,16 +3143,22 @@ async fn provider_returns() {
     refused(return_to(format!("state={}&code=c-1", URL_SAFE_NO_PAD.encode(&forged))).await.map(|r| r.status), "not found");
     assert_eq!(t.count(&acme, id, "Identity Verified").await, 0, "a forged state confirms nobody");
 
-    // Turning back at the provider is on the trail but is no failed attempt; a provider that confirms someone else is, and
-    // five of those (signing::MAX_ATTEMPTS) lock the step for a while.
+    // Turning back at the provider is on the trail but is no failed attempt; an address the provider does not say it verified
+    // (left out, or false as text) is refused as another person is, and five of those (signing::MAX_ATTEMPTS) lock the step.
     let state = param(start().await.unwrap().1["redirect"].as_str().unwrap(), "state");
     let r = return_to(format!("state={state}&error=access_denied")).await.unwrap();
     assert!(r.headers.iter().any(|(k, v)| k == "location" && v.ends_with("provider=refused")));
+    for unverified in [Value::Null, json!("false")] {
+        seen.lock().unwrap().verified_as = Some(unverified.clone());
+        assert!(provider_round(&t, &acme, &iris).await.ends_with("provider=refused"), "the signer's address, not verified ({unverified})");
+    }
+    seen.lock().unwrap().verified_as = None;
     seen.lock().unwrap().email = "eve@else.test".into();
-    for _ in 0..4 {
+    for _ in 0..2 {
         assert!(provider_round(&t, &acme, &iris).await.ends_with("provider=refused"), "another person");
     }
     start().await.expect("one turning back and four refusals do not lock the step");
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 0, "an unverified address confirms nobody");
     assert!(provider_round(&t, &acme, &iris).await.ends_with("provider=refused"));
     assert_eq!(t.count(&acme, id, "Provider Refused").await, 6);
     assert_eq!(t.count(&acme, id, "Identity Verified").await, 0, "nobody else is confirmed");

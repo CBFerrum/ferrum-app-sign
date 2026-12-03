@@ -857,19 +857,16 @@ pub async fn reassign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw
                 &sys,
                 &mut tx,
                 sid,
-                // A provider step under way belongs to the person before: its revision, certificate and identity go, and a new
-                // nonce makes its state count no more.
+                // A provider step under way belongs to the person before: its revision is ended (upkeep deletes its file), its
+                // certificate and identity go, and a new nonce makes its state count no more.
                 json!({"name": name, "email": email, "status": "Sent", "sent_at": ts(now()), "viewed_at": null, "failed_attempts": 0, "locked_until": null,
                        "identity_verified_at": null, "identity_channel": null, "reassigned_from": format!("{was}: {reason}"),
-                       "pending_file": null, "pending_digest": null, "pending_until": null, "pending_base": null,
+                       "pending_digest": null, "pending_until": ts(now()), "pending_base": null,
                        "certificate_subject": null, "certificate_issuer": null, "certificate_serial": null, "certificate_chain": null,
                        "provider_subject": null, "provider_reference": null, "assurance": null,
                        "provider_nonce": hex::encode(rand::random::<[u8; 16]>())}),
             )
             .await?;
-            if let Some(file) = s(&o.signer, "pending_file").and_then(|v| v.parse::<Uuid>().ok()) {
-                let _ = k.delete_file(&sys, file).await;
-            }
             let after = k.get_tx(&sys, &mut tx, "SignRequest", doc_id(&o.request)?, false).await?;
             let signer = rows(&after, "signers").into_iter().find(|r| id(r, "id") == Some(sid)).ok_or_else(not_found)?;
             event::record(
