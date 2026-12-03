@@ -23,6 +23,8 @@ pub async fn run(k: &Kernel, tenant: Uuid) -> Result<()> {
     let ctx = Ctx::system(tenant, k.registry.schema(tenant).await?);
     let mut first_error = None;
     let steps = [
+        // Office files are made PDFs before the drafts waiting for them are sent.
+        ("converting", crate::envelope::convert_pending(k, &ctx).await),
         ("sending", crate::envelope::send_pending(k, &ctx).await),
         ("expiry", expire(k, &ctx).await),
         ("reminders", remind(k, &ctx).await),

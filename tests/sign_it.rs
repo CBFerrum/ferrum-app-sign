@@ -199,6 +199,70 @@ async fn fake_pdf_renderer() -> String {
     format!("http://{addr}")
 }
 
+/// What the PDF service stand-in of [`pdf_service`] saw: each request's path and body (as text), how many sessions of the
+/// suite's database were idle inside a transaction when it was called; `then`, SQL it runs (on its own connection) before
+/// it answers; `answer`, the PDF it answers (a two-page one when unset).
+#[derive(Default)]
+struct Converted {
+    paths: Vec<String>,
+    bodies: Vec<String>,
+    idle_in_transaction: Vec<i64>,
+    then: Option<String>,
+    answer: Option<Vec<u8>>,
+}
+
+/// A PDF service standing in for Gotenberg that records what it is asked (see [`Converted`]).
+async fn pdf_service(pool: sqlx::PgPool) -> (String, Arc<Mutex<Converted>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let seen = Arc::new(Mutex::new(Converted::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let (head, body) = loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break (String::new(), Vec::new());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let len: usize = head
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break (head, buf[end + 4..end + 4 + len].to_vec());
+                }
+            };
+            let idle: i64 = sqlx::query_scalar("select count(*) from pg_stat_activity where datname = current_database() and state = 'idle in transaction'")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(-1);
+            let (then, answer) = {
+                let mut s = log.lock().unwrap();
+                s.paths.push(head.lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_string());
+                s.bodies.push(String::from_utf8_lossy(&body).to_string());
+                s.idle_in_transaction.push(idle);
+                (s.then.take(), s.answer.clone())
+            };
+            if let Some(sql) = then {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await.expect("the stand-in's change");
+            }
+            let body = answer.unwrap_or_else(|| contract_pdf("Converted"));
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
 // ───────────────────────────── harness ─────────────────────────────
 
 /// The tests share one database, which each resets.
@@ -3682,4 +3746,137 @@ async fn unreachable_within_the_day() {
     assert!(matches!(outcome, Err(Error::Unavailable(_))), "the seal is not made: {outcome:?}");
     let r = t.get(&asha, "SignRequest", id).await;
     assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "{r:?}");
+}
+
+// ───────────────────────────── S11-G3-office ─────────────────────────────
+
+/// A Word file's bytes: a ZIP's magic, then anything.
+fn docx() -> Vec<u8> {
+    let mut b = b"PK\x03\x04".to_vec();
+    b.extend((0..512u32).map(|i| (i * 7 % 251) as u8));
+    b
+}
+
+/// A request for Cleo with `terms.docx` as its document: sent as it is made (`queued`), or a person's draft with a
+/// Signature box.
+async fn office_request(t: &T, sender: &Ctx, queued: bool) -> Uuid {
+    let mut d = json!({"title": "Terms", "document": t.upload(sender, "terms.docx", &docx()).await,
+        "signers": [{"role": "Client", "name": "Cleo", "email": "cleo@client.test"}]});
+    if queued {
+        d["send_on_create"] = json!(true);
+    } else {
+        d["fields"] = json!([field("Client", "Signature", "C", 1, 72, 600, 200, 50)]);
+    }
+    uid(&t.k.insert(sender, "SignRequest", obj(d)).await.expect("a request of an Office file"))
+}
+
+#[test]
+fn an_office_source_is_converted_outside_the_transaction() {
+    run(office_converted());
+}
+
+/// S11-G3-office: a request made to be sent with a Word file waits as a draft; upkeep has the PDF service make it a PDF
+/// with no transaction of the suite's open meanwhile, puts it in place (what it was made from kept) and sends it.
+async fn office_converted() {
+    let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+    let pool = sqlx::PgPool::connect(&url).await.expect("the stand-in's connection");
+    let (base, seen) = pdf_service(pool).await;
+    let t = boot(KernelSettings { pdf_url: Some(base), ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let id = office_request(&t, &asha, true).await;
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!((r["status"].clone(), r["converting"].clone(), r["page_count"].clone()), (json!("Draft"), json!(true), Value::Null), "{r:?}");
+    t.maintenance(&acme).await;
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!(r["status"], json!("Sent"), "made a PDF, then sent: {r:?}");
+    assert_eq!(r["converted_from"], json!(format!("terms.docx {}", sha(&docx()))));
+    assert!(r["page_count"].as_i64().is_some_and(|n| n > 0) && r["converting"] != json!(true), "{r:?}");
+    let file: Uuid = r["document"].as_str().unwrap()[7..].parse().unwrap();
+    let (name, kind, bytes) = t.k.read_file(&asha, file).await.unwrap();
+    assert!(name.ends_with(".pdf") && kind == "application/pdf" && bytes.starts_with(b"%PDF-"), "{name} {kind}");
+    let seen = seen.lock().unwrap();
+    assert!(seen.paths.len() == 1 && seen.paths[0].ends_with("/forms/libreoffice/convert"), "{:?}", seen.paths);
+    assert_eq!(seen.idle_in_transaction, vec![0], "no transaction was held open while the service worked");
+}
+
+#[test]
+fn a_draft_changed_during_conversion_is_not_overwritten() {
+    run(office_changed_meanwhile());
+}
+
+/// S11-G3-office: while the service works, the person puts a PDF on the draft (by another connection): the PDF made is
+/// not put over it, and is deleted.
+async fn office_changed_meanwhile() {
+    let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+    let pool = sqlx::PgPool::connect(&url).await.expect("the stand-in's connection");
+    let (base, seen) = pdf_service(pool).await;
+    let t = boot(KernelSettings { pdf_url: Some(base), ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let id = office_request(&t, &asha, false).await;
+    let mine = contract_pdf("The person's own");
+    let path = t.upload(&asha, "own.pdf", &mine).await;
+    seen.lock().unwrap().then = Some(format!("update e_sign_request set document = '{path}', page_count = null where id = '{id}'"));
+    t.maintenance(&acme).await;
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!(r["document_sha256"], json!(sha(&mine)), "the person's PDF stays: {r:?}");
+    assert_eq!(r["converted_from"], Value::Null);
+    let made: i64 = t.scalar(&acme, "select count(*) from file_object where tenant_id = $1 and file_name = 'terms.pdf' and $2::uuid is not null", id).await;
+    assert_eq!(made, 0, "the PDF made from the Office file is deleted");
+}
+
+#[test]
+fn no_pdf_service_leaves_a_draft_and_says_why() {
+    run(office_without_a_service());
+}
+
+/// S11-G3-office: on a server with no PDF service, a request made to be sent with a Word file stays a draft, no longer
+/// sent by itself; its sender is told why, and the outbox says it failed.
+async fn office_without_a_service() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let id = office_request(&t, &asha, true).await;
+    t.maintenance(&acme).await;
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!((r["status"].clone(), r["converting"].clone(), r["send_on_create"].clone()), (json!("Draft"), json!(false), json!(false)), "{r:?}");
+    let told = t.notifications(&acme, &asha).await;
+    assert!(told.iter().any(|(_, body)| body.as_deref().is_some_and(|b| b.contains("Office files need the PDF service"))), "{told:?}");
+    let failed: i64 = t.scalar(&acme, "select count(*) from outbox where tenant_id = $1 and topic = 'sign.request_failed' and record_id = $2", id).await;
+    assert_eq!(failed, 1);
+}
+
+#[test]
+fn a_file_named_docx_that_is_not_one_is_refused_as_any_bad_pdf() {
+    run(not_really_office());
+}
+
+/// S11-G3-office: the name alone does not make an Office file: a `.docx` that is not one is refused as any file that is
+/// not a PDF.
+async fn not_really_office() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let junk: Vec<u8> = (0..512u32).map(|i| (i * 13 % 241) as u8 + 1).collect();
+    let d = json!({"title": "Junk", "document": t.upload(&asha, "junk.docx", &junk).await,
+        "signers": [{"role": "Client", "name": "Cleo", "email": "cleo@client.test"}]});
+    let m = refused(t.k.insert(&asha, "SignRequest", obj(d)).await, "invalid");
+    assert!(m.contains("the file is not a PDF"), "{m}");
+}
+
+#[test]
+fn send_is_refused_while_converting() {
+    run(send_while_converting());
+}
+
+/// S11-G3-office: a draft whose Word file is not yet a PDF cannot be sent.
+async fn send_while_converting() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let id = office_request(&t, &asha, false).await;
+    assert_eq!(t.get(&asha, "SignRequest", id).await["converting"], json!(true));
+    let m = refused(t.k.run_action(&asha, "SignRequest", id, "send", json!({})).await, "invalid");
+    assert!(m.contains("a document is still being made a PDF: try again in a minute"), "{m}");
 }

@@ -6,7 +6,7 @@ import { Link, useNavigate } from "react-router";
 import { FileUp } from "lucide-react";
 import { api, errorMessage, uploadFile, t, isolate } from "@ferrum/client";
 import { Alert, Button, Field, useShellTitle } from "@ferrum/kit";
-import { MAX_MB, refusal, sizeText, titleOf } from "./send";
+import { ACCEPT, MAX_MB, refusal, sizeText, titleOf } from "./send";
 import { TemplateCards } from "./Templates";
 
 export function NewRequest() {
@@ -70,7 +70,7 @@ export function NewRequest() {
           {t("Upload a PDF")}
         </h2>
         <label className="sg-drop" data-over={over || undefined} onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)} onDrop={drop}>
-          <input type="file" accept="application/pdf,.pdf" className="sr-only" onChange={(e) => take(e.target.files?.[0])} />
+          <input type="file" accept={ACCEPT} className="sr-only" onChange={(e) => take(e.target.files?.[0])} />
           <FileUp size={22} aria-hidden="true" />
           {file ? (
             <span>
@@ -91,7 +91,7 @@ export function NewRequest() {
               <input id="new-title" className="input" value={title} maxLength={200} onChange={(e) => setTitle(e.target.value)} />
             </Field>
             <Field label={t("More documents")} htmlFor="new-more" hint={t("Signed in the same request, each with its own boxes. At most 19 more.")}>
-              <input id="new-more" type="file" multiple accept="application/pdf,.pdf" className="input" onChange={(e) => { addMore(e.target.files); e.target.value = ""; }} />
+              <input id="new-more" type="file" multiple accept={ACCEPT} className="input" onChange={(e) => { addMore(e.target.files); e.target.value = ""; }} />
             </Field>
             {more.length > 0 && (
               <ul className="stack" aria-label={t("More documents")}>

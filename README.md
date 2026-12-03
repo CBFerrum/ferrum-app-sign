@@ -314,7 +314,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 | Signed copy checkable with a plain hash command | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Reminders and expiry | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Void and correct a signer's email | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Word and Office files as the source | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Word and Office files as the source | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Several documents in one request | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | In-person signing | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Payments collected at signing | ❌ | ✅ | ✅ | ❌ | 🟡 | ❌ |
@@ -346,7 +346,6 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 
 - 📜 Aadhaar eSign, and trust services bundled ready to use (Sign connects to the one a workspace chooses).
 - 🪪 ID document checks and a shipped text-message provider.
-- 📎 Word and Office files as the source.
 - 🧑‍🤝‍🧑 Payments at signing.
 - 🎨 Wording per template (it is per workspace today).
 - 🔤 Field values in scripts the PDF's standard fonts cannot show (they print as `?` until Sign embeds a font; a typed signature in any script is drawn by the signer's browser).
@@ -388,7 +387,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 - [ ] An ID document and selfie check through a provider.
 
 **Preparing documents**
-- [ ] Word and Office files as the source, and documents made from a record's fields.
+- [ ] Documents made from a record's fields.
 - [ ] Field rules (preset values, validation, conditions).
 
 **Evidence and legal**

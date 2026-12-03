@@ -88,6 +88,7 @@
     - {name: document, type: attach, required: true, description: "A PDF to sign in the same request: upload it with POST /api/files and set its /files/<id> path"}
     - {name: document_name, type: data, read_only: true, no_copy: true}
     - {name: document_sha256, type: data, label: Document SHA-256, read_only: true, no_copy: true}
+    - {name: converted_from, type: data, max_length: 255, read_only: true, no_copy: true, description: "The Office file this document was made from, and its SHA-256"}
     - {name: page_count, type: int, read_only: true, no_copy: true}
     - {name: page_sizes, type: json, read_only: true, hidden: true, no_copy: true, description: "[[width, height], ...] of each page as displayed, in points"}
     - {name: sealed_document, type: attach, read_only: true, no_copy: true, description: "This document signed (no certificate pages: the certificate is on the main document)"}
@@ -210,9 +211,11 @@
     - {name: title, type: data, required: true, max_length: 200, in_list: true}
     - {name: status, type: select, options: [Draft, Sent, In Progress, Completed, Declined, Expired, Voided], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
     - {name: message, type: text, max_length: 5000, description: "Shown to signers in the email and on the signing page"}
-    - {name: document, type: attach, required: true, description: "The PDF to sign: upload it with POST /api/files and set its /files/<id> path"}
+    - {name: document, type: attach, required: true, description: "The PDF to sign (or a Word, Excel or PowerPoint file, made a PDF before it is sent): upload it with POST /api/files and set its /files/<id> path"}
     - {name: document_name, type: data, read_only: true, no_copy: true}
     - {name: document_sha256, type: data, label: Document SHA-256, read_only: true, no_copy: true}
+    - {name: converted_from, type: data, max_length: 255, read_only: true, no_copy: true, description: "The Office file this document was made from, and its SHA-256"}
+    - {name: converting, type: check, read_only: true, hidden: true, no_copy: true, description: "An Office file among its documents waits to be made a PDF"}
     - {name: page_count, type: int, read_only: true, no_copy: true}
     - {name: page_sizes, type: json, read_only: true, hidden: true, no_copy: true, description: "[[width, height], ...] of each page as displayed, in points"}
     - {name: signing_mode, type: select, options: [Sequential, Parallel], default: Sequential, required: true, in_filter: true}

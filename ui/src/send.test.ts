@@ -183,7 +183,8 @@ describe("the file to be signed", () => {
     expect(refusal(pdf)).toBeNull();
     expect(refusal({ ...pdf, name: "scan", type: "application/pdf" })).toBeNull();
     expect(refusal({ ...pdf, name: "a.pdf", type: "" })).toBeNull();
-    expect(refusal({ ...pdf, name: "a.docx", type: "application/msword" })).toBe("Only PDF files can be signed here.");
+    expect(refusal({ ...pdf, name: "a.docx", type: "application/msword" })).toBeNull();
+    expect(refusal({ ...pdf, name: "a.exe", type: "application/octet-stream" })).toBe("Only PDF, Word, Excel and PowerPoint files can be signed here.");
     expect(refusal({ ...pdf, size: 26 * 1024 * 1024 })).toBe("That file is larger than 25 MB.");
     expect(refusal({ ...pdf, size: 25 * 1024 * 1024 })).toBeNull();
     expect(refusal({ ...pdf, size: 0 })).toBe("That file is empty.");

@@ -66,7 +66,11 @@ export interface SignRequest {
   page_count?: number | null;
   page_sizes?: [number, number][] | null;
   /** Documents 2 onwards of the request (the first is the fields above). */
-  more_documents?: { id?: string; document?: string | null; document_name?: string | null; page_count?: number | null; page_sizes?: [number, number][] | null }[] | null;
+  more_documents?: { id?: string; document?: string | null; document_name?: string | null; page_count?: number | null; page_sizes?: [number, number][] | null; converted_from?: string | null }[] | null;
+  /** An Office file among its documents waits to be made a PDF (upkeep, within a minute). */
+  converting?: boolean | null;
+  /** The Office file the document was made from, and its SHA-256. */
+  converted_from?: string | null;
   signing_mode: "Sequential" | "Parallel";
   signature_level?: "Simple" | "Advanced" | "Qualified" | null;
   signing_provider?: string | null;

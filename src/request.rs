@@ -147,8 +147,8 @@ impl DocHook for RequestHook {
     }
 
     async fn after_save(&self, hc: &mut HookCtx<'_>, doc: &Doc, old: Option<&Doc>) -> Result<()> {
-        // Sent as soon as its document is ready (see envelope.rs).
-        if crate::b(doc, "send_on_create") && status(doc) == "Draft" && !rows(doc, "fields").is_empty() {
+        // Sent as soon as its document is ready (see envelope.rs): an Office file is made a PDF first, by upkeep.
+        if crate::b(doc, "send_on_create") && status(doc) == "Draft" && !rows(doc, "fields").is_empty() && !crate::b(doc, "converting") {
             send(hc, doc).await?;
             return Ok(());
         }
@@ -299,6 +299,9 @@ pub(crate) async fn send(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<Value> {
     let (k, ctx) = (hc.kernel, hc.ctx);
     if status(doc) != "Draft" {
         return Err(Error::invalid("only draft requests can be sent"));
+    }
+    if crate::b(doc, "converting") {
+        return Err(Error::invalid("a document is still being made a PDF: try again in a minute"));
     }
     let mut errors = check_sendable(doc);
     // The provider named must be one, of the kind the request needs.

@@ -167,6 +167,7 @@ export function RequestView({ request: r }: { request: SignRequest }) {
           <section className="sg-side-card" aria-labelledby="doc-head">
             <h3 id="doc-head">{tr("Document")}</h3>
             <p className="sg-wrap">{isolate(r.document_name ?? "")}</p>
+            {r.converted_from && <p className="faint sg-wrap">{tr("Made from {converted_from}", { converted_from: r.converted_from })}</p>}
             <div className="sg-fp">
               <span className="faint">{tr("Fingerprint (SHA-256)")}</span>
               <span className="mono" title={r.document_sha256 ?? ""}>

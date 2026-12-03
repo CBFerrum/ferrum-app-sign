@@ -223,8 +223,17 @@ export function sizeText(bytes: number): string {
 }
 
 /** Why a file cannot be sent, before it goes anywhere. */
+/** Office files the server makes a PDF of before the request is sent. */
+export const OFFICE = ["doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"];
+
+/** What the file pickers offer: PDFs and the Office files above. */
+export const ACCEPT = ["application/pdf", ".pdf", ...OFFICE.map((e) => `.${e}`)].join(",");
+
+/** Whether a file's name is an Office file's (the server also checks its bytes). */
+export const isOffice = (name: string) => OFFICE.includes(name.toLowerCase().split(".").pop() ?? "");
+
 export function refusal(f: { name: string; type: string; size: number }): string | null {
-  if (!/\.pdf$/i.test(f.name) && f.type !== "application/pdf") return tr("Only PDF files can be signed here.");
+  if (!/\.pdf$/i.test(f.name) && f.type !== "application/pdf" && !isOffice(f.name)) return tr("Only PDF, Word, Excel and PowerPoint files can be signed here.");
   if (f.size > MAX_MB * 1024 * 1024) return tr("That file is larger than {MAX_MB} MB.", { MAX_MB });
   if (f.size === 0) return tr("That file is empty.");
   return null;

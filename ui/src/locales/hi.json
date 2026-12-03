@@ -172,7 +172,6 @@
   "Once everyone has signed, the sealed copy goes to the sender, and to you by email if the sender's workspace sends email. This link has now been used and can't be used again. You can close this page.": "सभी के हस्ताक्षर करने के बाद, सील की गई प्रति भेजने वाले को जाती है, और अगर भेजने वाले का कार्यक्षेत्र ईमेल भेजता है तो ईमेल से आपको। यह लिंक अब उपयोग हो चुका है और फिर उपयोग नहीं हो सकता। आप यह पेज बंद कर सकते हैं।",
   "One after another": "एक के बाद एक",
   "One signer after another. You're up.": "एक के बाद एक हस्ताक्षरकर्ता। अब आपकी बारी है।",
-  "Only PDF files can be signed here.": "यहाँ केवल PDF फ़ाइलों पर हस्ताक्षर हो सकते हैं।",
   "Open the PDF": "PDF खोलें",
   "Open the PDF (1 page)": "PDF खोलें (1 पृष्ठ)",
   "Open the PDF ({n} pages)": "PDF खोलें ({n} पृष्ठ)",
@@ -480,5 +479,10 @@
   "That took too long, or the document changed meanwhile. Start again.": "इसमें बहुत देर लगी, या इस बीच दस्तावेज़ बदल गया। फिर से शुरू करें।",
   "A digital signature made with your own certificate through {name}.": "{name} के माध्यम से आपके अपने प्रमाणपत्र से बना डिजिटल हस्ताक्षर।",
   "Identity number on their certificate (optional)": "उनके प्रमाणपत्र पर पहचान संख्या (वैकल्पिक)",
-  "For signers whose certificate names no e-mail address": "उन हस्ताक्षरकर्ताओं के लिए जिनके प्रमाणपत्र में कोई ईमेल पता नहीं है"
+  "For signers whose certificate names no e-mail address": "उन हस्ताक्षरकर्ताओं के लिए जिनके प्रमाणपत्र में कोई ईमेल पता नहीं है",
+  "Only PDF, Word, Excel and PowerPoint files can be signed here.": "यहाँ केवल PDF, Word, Excel और PowerPoint फ़ाइलों पर हस्ताक्षर हो सकते हैं।",
+  "Making a PDF of your document…": "आपके दस्तावेज़ से PDF बनाया जा रहा है…",
+  "Still working: this page can be closed, you will be told": "अभी काम चल रहा है: यह पेज बंद किया जा सकता है, आपको बताया जाएगा",
+  "{name} could not be made a PDF. Office files need the PDF service on this server; your notifications say why.": "{name} से PDF नहीं बन सका। Office फ़ाइलों के लिए इस सर्वर पर PDF सेवा चाहिए; कारण आपकी सूचनाओं में है।",
+  "Made from {converted_from}": "{converted_from} से बना"
 }
