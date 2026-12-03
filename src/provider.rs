@@ -749,6 +749,7 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
     let value = answer.get("signature").and_then(Value::as_str).ok_or_else(|| Error::Unavailable("the service gave no signature".into()))?;
     let raw =
         STANDARD.decode(value.trim()).or_else(|_| URL_SAFE_NO_PAD.decode(value.trim())).map_err(|_| Error::invalid("the service's signature is not base64"))?;
+    let mut unstamped = false;
     let finished = if provider.returns == "cms" {
         pades::put(placed, &raw).map_err(Error::invalid)?
     } else {
@@ -759,7 +760,16 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
         let one =
             Signed { hash: Hash::S256, attributes, signature, algorithm: x509_cert::der::asn1::ObjectIdentifier::new_unwrap(algorithm), chain: chain.clone() };
         let token = match &settings.timestamp_connection {
-            Some(connection) => Some(crate::tsa::stamp(k, sys, connection, &crate::tsa::imprint_of(&one.signature)).await?.0),
+            Some(connection) => match crate::tsa::stamp(k, sys, connection, &crate::tsa::imprint_of(&one.signature)).await {
+                Ok((token, _)) => Some(token),
+                // The signer's authorisation is spent at signHash: an authority out of reach does not cost them a second
+                // signature. Embedded without a token; the workspace's seal at completion time-stamps the whole file.
+                Err(Error::Unavailable(_)) => {
+                    unstamped = true;
+                    None
+                }
+                Err(e) => return Err(e),
+            },
             None => None,
         };
         pades::assemble(placed, &one, token.as_deref()).map_err(Error::invalid)?
@@ -812,10 +822,11 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
             initials: None,
             values,
             method: Some(format!(
-                "signed digitally through {} ({}, {})",
+                "signed digitally through {} ({}, {}){}",
                 provider.name,
                 s(&signer, "assurance").unwrap_or("no level given"),
-                crate::clean(&subject, 300)
+                crate::clean(&subject, 300),
+                if unstamped { "; Signed without a time stamp: the authority was unreachable" } else { "" }
             )),
         };
         let key = token::signing_key(k, &mut tx, sys.tenant).await?;

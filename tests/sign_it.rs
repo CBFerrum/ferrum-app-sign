@@ -3039,6 +3039,38 @@ async fn forged_signature() {
 }
 
 #[test]
+fn a_digital_signature_survives_an_unreachable_authority() {
+    run(digital_unstamped());
+}
+
+/// sign-L2: the time-stamping authority answers 503 when a digital signer comes back: the signature is embedded without a
+/// token, the signer is Signed after ONE signHash at the service, and the trail says it went without a stamp.
+async fn digital_unstamped() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
+    let (seen, authority, _) = providers(&t, &acme).await;
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa-down", &stand_in_down().await)).await.expect("the authority out of service");
+    let d = json!({"title": "Unstamped", "document": t.upload(&asha, "u.pdf", &contract_pdf("Unstamped")).await, "signature_level": "Qualified",
+        "signing_provider": "qtsp", "signers": [{"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
+        "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa-down"})), None).await.unwrap();
+    acting_for(&seen, &authority, "Ana Alves", "ana@client.test");
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
+    let back = provider_round(&t, &acme, &ana).await;
+    assert!(back.ends_with("provider=done"), "signed although the authority is down: {back}");
+    assert_eq!(signer_row(&t.get(&asha, "SignRequest", id).await, "Ana")["status"], json!("Signed"));
+    assert_eq!(seen.lock().unwrap().signed, 1, "one signature at the trust service");
+    let details = event_details(&t, &acme, id, "Signed").await;
+    assert!(details.contains("Signed without a time stamp: the authority was unreachable"), "{details}");
+}
+
+#[test]
 fn two_digital_signers_of_one_order_both_end_up_in_the_document() {
     run(same_order());
 }
