@@ -62,10 +62,10 @@ pub async fn system(k: &Kernel, tenant: Uuid) -> Result<Ctx> {
 }
 
 /// A link opened under the request's row lock.
-struct Opened {
-    request: Doc,
-    signer: Doc,
-    key: Vec<u8>,
+pub(crate) struct Opened {
+    pub(crate) request: Doc,
+    pub(crate) signer: Doc,
+    pub(crate) key: Vec<u8>,
 }
 
 impl Opened {
@@ -220,7 +220,7 @@ impl Gate<Value> {
 
 /// Opens a link, applies the gate and the access code, records the first view, then runs `then`
 /// in the same transaction (which `then` commits).
-async fn with_link<T, F, Fut>(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, then: F) -> Result<Gate<T>>
+pub(crate) async fn with_link<T, F, Fut>(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, then: F) -> Result<Gate<T>>
 where
     F: Fn(Opened, Tx, Ctx) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -299,6 +299,12 @@ pub async fn view(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Resu
             "fields": mine.iter().map(|f| field_view(f, &o.signer)).collect::<Vec<_>>(),
             "needs": {"signature": needs("Signature"), "initials": needs("Initials")},
             "identity": {"code": request::code_channel(r, &o.signer), "verified": o.signer.get("identity_verified_at").is_some_and(|v| !v.is_null())},
+            // A step with a provider (who they are; for a digital signature, then the signature itself): its connection and
+            // which step is next (1, then 2 for a digital signature).
+            "provider": (request::identity_step(r, &o.signer) == Some("provider")).then(|| json!({
+                "name": crate::provider::connection_of(r), "digital": crate::provider::digital(r), "level": s(r, "signature_level"),
+                "next": if o.signer.get("identity_verified_at").is_none_or(Value::is_null) { 1 } else { 2 },
+            })),
             "can_reassign": crate::b(r, "allow_reassign"),
             // The workspace's own words, or null: the page shows Sign's sentence in the signer's language.
             "consent": settings.consent_text,
@@ -331,9 +337,11 @@ pub async fn document(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, n: 
 }
 
 /// A drawn (PNG data URL) or typed mark.
-enum Ink {
+pub(crate) enum Ink {
     Drawn(String),
     Typed(String),
+    /// Typed in a script the standard fonts cannot show: the browser's drawing of it (stamped) and the text (kept).
+    Rendered(String, String),
 }
 
 fn ink(v: Option<&Value>, what: &str) -> std::result::Result<Option<Ink>, FieldError> {
@@ -346,17 +354,28 @@ fn ink(v: Option<&Value>, what: &str) -> std::result::Result<Option<Ink>, FieldE
                 Ok(Some(Ink::Drawn(url.to_string())))
             }
             (None, Some(t)) => Ok(Some(Ink::Typed(signature::typed(t).map_err(bad)?))),
-            _ => Err(bad("send either {\"image\": \"data:image/png;base64,...\"} or {\"text\": \"...\"}".into())),
+            // Typed text with the browser's drawing of it: the drawing is kept only when the fonts cannot show the text.
+            (Some(url), Some(t)) => {
+                let t = signature::typed(t).map_err(bad)?;
+                if pdf::shows(&t) {
+                    return Ok(Some(Ink::Typed(t)));
+                }
+                signature::decode(&signature::png_bytes(url).map_err(bad)?).map_err(bad)?;
+                Ok(Some(Ink::Rendered(url.to_string(), t)))
+            }
+            _ => Err(bad("send {\"image\": \"data:image/png;base64,...\"}, {\"text\": \"...\"} or both".into())),
         },
         Some(_) => Err(bad("send either {\"image\": ...} or {\"text\": ...}".into())),
     }
 }
 
 /// The validated submission: the signer's marks and every field's value.
-struct Submission {
-    signature: Option<Ink>,
-    initials: Option<Ink>,
-    values: Vec<(Uuid, String)>,
+pub(crate) struct Submission {
+    pub(crate) signature: Option<Ink>,
+    pub(crate) initials: Option<Ink>,
+    pub(crate) values: Vec<(Uuid, String)>,
+    /// How they signed, for the trail, when not drawn or typed on the page (a digital signature).
+    pub(crate) method: Option<String>,
 }
 
 fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submission> {
@@ -371,6 +390,10 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
         Some(Value::Object(m)) => m,
         Some(_) => return Err(Error::field("values", "must be an object of field id → value")),
     };
+    // Only the signer's own mark may be drawn by their browser; a field's value is stamped as typed.
+    if body.get("images").is_some_and(|v| !v.is_null()) {
+        return Err(Error::field("images", "a field's value is stamped as typed; only your signature and initials may be drawn"));
+    }
     for key in values.keys() {
         let entry = mine.iter().find(|f| s(f, "id") == Some(key.as_str()));
         if !entry.is_some_and(|f| matches!(s(f, "field_type"), Some("Text" | "Checkbox" | "Dropdown" | "Radio" | "Number" | "Attachment"))) {
@@ -391,7 +414,7 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
     }
     if has("Initials") && initials.is_none() {
         let from = match &signature {
-            Some(Ink::Typed(t)) => t.clone(),
+            Some(Ink::Typed(t) | Ink::Rendered(_, t)) => t.clone(),
             _ => s(&o.signer, "name").unwrap_or_default().to_string(),
         };
         let derived = signature::initials_of(&from);
@@ -410,11 +433,11 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
         let value = match s(f, "field_type") {
             Some("Signature") => signature.as_ref().map(|i| match i {
                 Ink::Drawn(_) => "Drawn signature".to_string(),
-                Ink::Typed(t) => t.clone(),
+                Ink::Typed(t) | Ink::Rendered(_, t) => t.clone(),
             }),
             Some("Initials") => initials.as_ref().map(|i| match i {
                 Ink::Drawn(_) => "Drawn initials".to_string(),
-                Ink::Typed(t) => t.clone(),
+                Ink::Typed(t) | Ink::Rendered(_, t) => t.clone(),
             }),
             Some("Name") => s(&o.signer, "name").map(str::to_string),
             Some("Date Signed") => Some(today.to_string()),
@@ -510,7 +533,7 @@ fn prepare(o: &Opened, body: &Map<String, Value>, today: &str) -> Result<Submiss
             None => {}
         }
     }
-    if errors.is_empty() { Ok(Submission { signature, initials, values: out }) } else { Err(Error::Validation(errors)) }
+    if errors.is_empty() { Ok(Submission { signature, initials, values: out, method: None }) } else { Err(Error::Validation(errors)) }
 }
 
 /// A Number field's value: a decimal with at most the field's places, within its bounds, as text without trailing zeros.
@@ -564,9 +587,18 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
             tx.commit().await?;
             return Err(e);
         }
+        if crate::provider::digital(&o.request) {
+            tx.rollback().await?;
+            return Err(Error::Forbidden("this request is signed digitally through your trust service: approve your signature there".into()));
+        }
         if code_pending(&o) {
             tx.rollback().await?;
-            return Err(Error::Forbidden("confirm the code we sent you before signing".into()));
+            let why = if request::code_channel(&o.request, &o.signer).is_some() {
+                "confirm the code we sent you before signing"
+            } else {
+                "confirm who you are before signing"
+            };
+            return Err(Error::Forbidden(why.into()));
         }
         let plan = prepare(&o, &body, &sys.today().to_string())?;
         let (status, all_signed) = apply_signature(k, &sys, &mut tx, &o, plan, c, &submission).await?;
@@ -589,7 +621,7 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
     })
 }
 
-async fn apply_signature(k: &Kernel, sys: &Ctx, tx: &mut Tx, o: &Opened, plan: Submission, c: &Client, submission: &str) -> Result<(String, bool)> {
+pub(crate) async fn apply_signature(k: &Kernel, sys: &Ctx, tx: &mut Tx, o: &Opened, plan: Submission, c: &Client, submission: &str) -> Result<(String, bool)> {
     let at = ts(now());
     let mut values = json!({
         "status": "Signed", "signed_at": at, "ip_hash": o.ip_hash(c), "user_agent": c.user_agent.as_deref().map(|u| clean(u, 500)),
@@ -599,6 +631,10 @@ async fn apply_signature(k: &Kernel, sys: &Ctx, tx: &mut Tx, o: &Opened, plan: S
         match mark {
             Some(Ink::Drawn(url)) => values[format!("{kind}_image")] = json!(url),
             Some(Ink::Typed(t)) => values[format!("{kind}_text")] = json!(t),
+            Some(Ink::Rendered(url, t)) => {
+                values[format!("{kind}_image")] = json!(url);
+                values[format!("{kind}_text")] = json!(t);
+            }
             None => {}
         }
     }
@@ -608,8 +644,10 @@ async fn apply_signature(k: &Kernel, sys: &Ctx, tx: &mut Tx, o: &Opened, plan: S
         k.set_child_values_tx(sys, tx, "SignRequest", "fields", *fid, obj(json!({"value": v}))).await?;
     }
     let actor = s(&o.signer, "email").unwrap_or_default().to_string();
-    let method = match plan.signature {
-        Some(Ink::Drawn(_)) => "signature drawn",
+    let method = match (&plan.method, &plan.signature) {
+        (Some(m), _) => m.as_str(),
+        (None, Some(Ink::Drawn(_))) => "signature drawn",
+        (None, Some(Ink::Rendered(..))) => "signature typed, drawn by the signer's browser",
         _ => "signature typed",
     };
     let method = match s(&o.signer, "hosted_by") {
@@ -819,8 +857,14 @@ pub async fn reassign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw
                 &sys,
                 &mut tx,
                 sid,
+                // A provider step under way belongs to the person before: its revision is ended (upkeep deletes its file), its
+                // certificate and identity go, and a new nonce makes its state count no more.
                 json!({"name": name, "email": email, "status": "Sent", "sent_at": ts(now()), "viewed_at": null, "failed_attempts": 0, "locked_until": null,
-                       "identity_verified_at": null, "identity_channel": null, "reassigned_from": format!("{was}: {reason}")}),
+                       "identity_verified_at": null, "identity_channel": null, "reassigned_from": format!("{was}: {reason}"),
+                       "pending_digest": null, "pending_until": ts(now()), "pending_base": null,
+                       "certificate_subject": null, "certificate_issuer": null, "certificate_serial": null, "certificate_chain": null,
+                       "provider_subject": null, "provider_reference": null, "assurance": null,
+                       "provider_nonce": hex::encode(rand::random::<[u8; 16]>())}),
             )
             .await?;
             let after = k.get_tx(&sys, &mut tx, "SignRequest", doc_id(&o.request)?, false).await?;
@@ -960,7 +1004,7 @@ pub async fn attach(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, field
             // Under the request's lock, again: another upload may have used the last place.
             let f = o.my_fields().into_iter().find(|f| id(f, "id") == Some(fid)).filter(|f| s(f, "field_type") == Some("Attachment")).ok_or_else(not_found)?;
             let uploads = upload_count(&o.signer, fid);
-            if uploads >= MAX_UPLOADS || code_pending(&o) {
+            if uploads >= MAX_UPLOADS {
                 tx.rollback().await?;
                 return Err(Error::invalid("you have uploaded a file here too many times"));
             }
@@ -1004,7 +1048,7 @@ pub async fn attach(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, field
 
 /// The request asks this signer for a one-time code they have not confirmed yet: they may look, not act.
 fn code_pending(o: &Opened) -> bool {
-    request::code_channel(&o.request, &o.signer).is_some() && o.signer.get("identity_verified_at").is_none_or(Value::is_null)
+    request::identity_step(&o.request, &o.signer).is_some() && o.signer.get("identity_verified_at").is_none_or(Value::is_null)
 }
 
 fn upload_count(signer: &Doc, field: Uuid) -> i64 {

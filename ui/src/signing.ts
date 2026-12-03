@@ -56,6 +56,8 @@ export interface SigningView {
   needs: { signature: boolean; initials: boolean };
   /** The workspace's own sentence, or null: the page words Sign's own. */
   consent: string | null;
+  /** A step with a provider: who the signer is (next 1), then, for a digital signature, the signature itself (next 2). */
+  provider?: { name?: string | null; digital: boolean; level?: string | null; next: number } | null;
   /** The brand the signing page carries (`Kernel::public_brand`), when the workspace chose one. */
   brand?: { name?: string | null; logo?: string | null } | null;
 }
@@ -271,22 +273,45 @@ export function initialsOf(name: string): string {
 
 export interface SignBody {
   consent: true;
-  signature?: Mark;
-  initials?: Mark;
+  signature?: Mark | { text: string; image: string };
+  initials?: Mark | { text: string; image: string };
   values: Record<string, string | boolean>;
 }
 
-/** The body that signs. Checkboxes always go (true or false), text only when written. */
-export function signBody(fields: SigningField[], e: Entry): SignBody {
+const WIN_ANSI_EXTRA = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸȘșȚț";
+
+/** Whether the PDF's standard fonts show every character of `text` (WinAnsi; Latin Extended-A as its base letters), as the
+ *  server decides it (`pdf::shows`). A typed mark in other scripts is drawn by the browser and stamped as an image. */
+export function fontShows(text: string): boolean {
+  for (const ch of text) {
+    const c = ch.codePointAt(0) ?? 0;
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) continue;
+    if (c <= 0x7e || (c >= 0xa0 && c <= 0x17f) || WIN_ANSI_EXTRA.includes(ch)) continue;
+    return false;
+  }
+  return true;
+}
+
+/** Draws text as a PNG data URL (typed marks in italic ink); null when it cannot. */
+export type Draw = (text: string, typed: boolean) => string | null;
+
+/** The body that signs. Checkboxes always go (true or false), text only when written. With `draw`, a typed mark the fonts
+ *  cannot show also goes as the browser draws it (the signer's own mark only: a field's value is stamped as typed). */
+export function signBody(fields: SigningField[], e: Entry, also: { name?: string | null; draw?: Draw } = {}): SignBody {
   const values: Record<string, string | boolean> = {};
+  const picture = (text: string, typed: boolean) => (also.draw && text && !fontShows(text) ? also.draw(text, typed) : null);
   for (const f of fields) {
     const v = e.values[f.id];
     if (f.field_type === "Checkbox") values[f.id] = v === true;
     if (typeof v === "string" && v.trim() && ["Text", "Dropdown", "Radio", "Number", "Attachment"].includes(f.field_type)) values[f.id] = v.trim();
   }
+  const mark = (m: Mark) => {
+    const p = "text" in m ? picture(m.text, true) : null;
+    return p && "text" in m ? { text: m.text, image: p } : m;
+  };
   const body: SignBody = { consent: true, values };
-  if (fields.some((f) => f.field_type === "Signature") && e.signature) body.signature = e.signature;
-  if (fields.some((f) => f.field_type === "Initials") && e.initials) body.initials = e.initials;
+  if (fields.some((f) => f.field_type === "Signature") && e.signature) body.signature = mark(e.signature);
+  if (fields.some((f) => f.field_type === "Initials") && e.initials) body.initials = mark(e.initials);
   return body;
 }
 

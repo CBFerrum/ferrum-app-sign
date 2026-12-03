@@ -46,8 +46,12 @@ pub fn signed_by_all(doc: &Doc) -> bool {
     signing.iter().any(|r| s(r, "status") == Some("Signed")) && signing.iter().all(|r| matches!(s(r, "status"), Some("Signed" | "Not Needed")))
 }
 
-/// The one-time code a signer confirms before signing, when one is asked: `email` or `text`.
-pub fn code_channel(request: &Doc, signer: &Doc) -> Option<&'static str> {
+/// How a signer confirms who they are before signing, when it is asked: a one-time code by `email` or `text`, or with a
+/// `provider` (always, for a digital signature: the trust service's certificate is the identity).
+pub fn identity_step(request: &Doc, signer: &Doc) -> Option<&'static str> {
+    if crate::provider::digital(request) {
+        return Some("provider");
+    }
     let asked = match s(signer, "verify_identity") {
         Some("As Request") | None => s(request, "verify_identity"),
         own => own,
@@ -55,8 +59,14 @@ pub fn code_channel(request: &Doc, signer: &Doc) -> Option<&'static str> {
     match asked {
         Some("Email Code") => Some("email"),
         Some("Text Code") => Some("text"),
+        Some("Provider") => Some("provider"),
         _ => None,
     }
+}
+
+/// The one-time code a signer confirms before signing, when one is asked: `email` or `text`.
+pub fn code_channel(request: &Doc, signer: &Doc) -> Option<&'static str> {
+    identity_step(request, signer).filter(|c| *c != "provider")
 }
 
 /// Signers who may sign now: everyone who has not signed in parallel mode; in sequential mode
@@ -247,6 +257,32 @@ fn check_sendable(doc: &Doc) -> Vec<FieldError> {
             );
         }
     }
+    if crate::provider::digital(doc) {
+        // Each signer signs the working document in turn, through the trust service: one document, one signature box per
+        // signer, and only the fields a digital signature fills (S11-G6).
+        if !sequential(doc) {
+            errors.push(FieldError::new("signing_mode", "Advanced and Qualified signatures are made one signer after another: choose Sequential"));
+        }
+        if s(doc, "signing_provider").is_none() {
+            errors.push(FieldError::new("signing_provider", "name the trust service's connection"));
+        }
+        if !rows(doc, "more_documents").is_empty() {
+            errors.push(FieldError::new("more_documents", "a digitally signed request has one document"));
+        }
+        for (i, f) in fields.iter().enumerate() {
+            if !matches!(s(f, "field_type"), Some("Signature" | "Name" | "Date Signed")) {
+                errors.push(FieldError::new("field_type", "a digital signature fills only Signature, Name and Date Signed fields").in_row("fields", i));
+            }
+        }
+        for (i, sg) in signers.iter().enumerate().filter(|(_, sg)| !copy_only(sg)) {
+            let role = role_key(s(sg, "role").unwrap_or_default());
+            if fields.iter().filter(|f| role_key(s(f, "role").unwrap_or_default()) == role && s(f, "field_type") == Some("Signature")).count() > 1 {
+                errors.push(FieldError::new("role", "a digital signature has one Signature box per signer").in_row("signers", i));
+            }
+        }
+    } else if s(doc, "identity_provider").is_none() && signers.iter().any(|sg| !copy_only(sg) && identity_step(doc, sg) == Some("provider")) {
+        errors.push(FieldError::new("identity_provider", "name the connection that confirms who signers are"));
+    }
     let roles = document::check_roles(doc, "signers", &mut errors);
     document::check_fields(doc, &roles, &mut errors);
     errors
@@ -264,7 +300,17 @@ pub(crate) async fn send(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<Value> {
     if status(doc) != "Draft" {
         return Err(Error::invalid("only draft requests can be sent"));
     }
-    let errors = check_sendable(doc);
+    let mut errors = check_sendable(doc);
+    // The provider named must be one, of the kind the request needs.
+    if let Some(name) = crate::provider::connection_of(doc).filter(|_| errors.is_empty()) {
+        let wanted = if crate::provider::digital(doc) { "signing" } else { "identity" };
+        let field = if wanted == "signing" { "signing_provider" } else { "identity_provider" };
+        match crate::provider::load(hc.tx, ctx.tenant, name).await {
+            Ok(p) if p.role == "signing" || wanted == "identity" => {}
+            Ok(_) => errors.push(FieldError::new(field, format!("{name} only confirms who people are; a trust service signs"))),
+            Err(e) => errors.push(FieldError::new(field, e.to_string())),
+        }
+    }
     if !errors.is_empty() {
         return Err(Error::Validation(errors));
     }
@@ -602,13 +648,24 @@ pub async fn verify(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc) -> Result<Val
         others.push(json!({"n": d.n, "name": d.name, "original": original, "sealed": sealed}));
     }
     let all_ok = others.iter().all(|o| o["original"]["ok"] == json!(true) && (o["sealed"].is_null() || o["sealed"]["ok"] == json!(true)));
-    let valid = original["ok"] == json!(true) && (sealed.is_null() || sealed["ok"] == json!(true)) && all_ok && seal_ok && problem.is_none();
+    // A digitally signed request's certificate of completion, a file of its own.
+    let certificate = match s(doc, "certificate_document") {
+        Some(path) => file_check(k, ctx.tenant, Some(path), s(doc, "certificate_sha256"), true).await,
+        None => Value::Null,
+    };
+    let valid = original["ok"] == json!(true)
+        && (sealed.is_null() || sealed["ok"] == json!(true))
+        && (certificate.is_null() || certificate["ok"] == json!(true))
+        && all_ok
+        && seal_ok
+        && problem.is_none();
     Ok(json!({
         "valid": valid,
         "status": status(doc),
         "original": original,
         "sealed": sealed,
         "seal": seal,
+        "certificate": certificate,
         "documents": others,
         "audit_trail": {"ok": problem.is_none(), "events": check.events, "head": check.head, "problem": problem},
     }))

@@ -6,6 +6,7 @@ import {
   closedCopy,
   complete,
   emptyEntry,
+  fontShows,
   initialsOf,
   locate,
   nextTask,
@@ -216,6 +217,28 @@ describe("signing", () => {
     });
     e.values.chk = false;
     expect(signBody(fields, e).values).toEqual({ txt: "Acme", chk: false });
+  });
+
+  it("knows the text the PDF's fonts cannot show", () => {
+    for (const latin of ["Zoë Ørsted", "Łukasz Żółw", "what?", "Ștefan", "€ 5"]) expect(fontShows(latin)).toBe(true);
+    for (const other of ["राम शर्मा", "محمد", "李雷", "Zoë 李"]) expect(fontShows(other)).toBe(false);
+  });
+
+  it("sends a drawing of a typed mark the fonts cannot show, never of a field's value", () => {
+    const rich = [box("sig", "Signature", 1, 10), box("nm", "Name", 1, 40), box("t", "Text", 1, 70), box("lat", "Text", 1, 100)];
+    const e = emptyEntry();
+    e.signature = { text: "राम" };
+    e.values = { t: "नमस्ते", lat: "Acme" };
+    const draw = (text: string, typed: boolean) => `data:image/png;base64,${typed ? "T" : "P"}${text.length}`;
+    const body = signBody(rich, e, { name: "राम शर्मा", draw });
+    expect(body.signature).toEqual({ text: "राम", image: "data:image/png;base64,T3" });
+    expect("images" in body).toBe(false);
+    expect(body.values).toEqual({ t: "नमस्ते", lat: "Acme" });
+    e.signature = { text: "Ram" };
+    e.values = { lat: "Acme" };
+    const latin = signBody(rich, e, { name: "Ram Sharma", draw });
+    expect(latin.signature).toEqual({ text: "Ram" });
+    expect("images" in latin).toBe(false);
   });
 
   it("sends no mark for a box the signer does not have", () => {

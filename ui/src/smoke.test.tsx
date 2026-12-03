@@ -218,6 +218,12 @@ describe("what a signer is asked for", () => {
     expect(html).toContain("not</strong> a PAdES signature");
     expect(html).toContain("qualified");
   });
+
+  it("says a digital signature is the signer's own, through the trust service", () => {
+    const html = renderToStaticMarkup(<AboutDialog open onClose={() => {}} provider={{ name: "qtsp", digital: true }} />);
+    expect(html).toContain("your own certificate through qtsp");
+    expect(html).not.toContain("PAdES");
+  });
 });
 
 describe("the lists", () => {

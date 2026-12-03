@@ -401,6 +401,11 @@
   font-size: var(--text-xs);
 }
 
+.sg-provider {
+  display: grid;
+  gap: 0.5rem;
+}
+
 .sg-primary {
   display: grid;
   gap: 0.375rem;

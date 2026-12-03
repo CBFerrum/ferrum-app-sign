@@ -8,6 +8,8 @@
 //! * `POST /signing/{token}/sign` — `{consent, signature, initials?, values?}`
 //! * `POST /signing/{token}/decline` — `{reason}`
 //! * `POST /signing/{token}/attachments/{field}` — the file as the body (`X-File-Name` names it), for an Attachment field
+//! * `POST /signing/{token}/provider/start` — the address of the signer's next step with their provider (S11-G6)
+//! * `GET /provider/return?state=&code=` — where the provider sends the signer back (the state is the right)
 //! * `POST /verify` — a PDF as the body: is it a document sealed here, unchanged?
 //!
 //! The access code, when the signer has one, goes in the `X-Access-Code` header; the session of a signer whose link is
@@ -66,6 +68,8 @@ impl Site for SignSite {
                 let name = header(&req, "x-file-name").unwrap_or_default();
                 signing::attach(k, tenant, t, &client, field, name, &req.body).await?.into_response()
             }
+            ("POST", ["signing", t, "provider", "start"]) => crate::provider::start(k, tenant, t, &client).await?.into_response(),
+            ("GET", ["provider", "return"]) => crate::provider::back(k, tenant, &req.query, &client).await?,
             ("POST", ["signing", t, "decline"]) => signing::decline(k, tenant, t, &client, &req.body).await?.into_response(),
             ("POST", ["signing", t, "code"]) => signing::send_code(k, tenant, t, &client).await?.into_response(),
             ("POST", ["signing", t, "verify"]) => signing::confirm_code(k, tenant, t, &client, &req.body).await?.into_response(),

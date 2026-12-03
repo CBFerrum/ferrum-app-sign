@@ -66,6 +66,8 @@ export interface SignRequest {
   /** Documents 2 onwards of the request (the first is the fields above). */
   more_documents?: { id?: string; document?: string | null; document_name?: string | null; page_count?: number | null; page_sizes?: [number, number][] | null }[] | null;
   signing_mode: "Sequential" | "Parallel";
+  signature_level?: "Simple" | "Advanced" | "Qualified" | null;
+  signing_provider?: string | null;
   expires_on?: string | null;
   expires_at?: string | null;
   reference_entity?: string | null;

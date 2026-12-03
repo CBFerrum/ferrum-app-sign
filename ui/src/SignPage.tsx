@@ -234,6 +234,23 @@ export function SigningPage() {
 
 // ───────────────────────── the page's frame ─────────────────────────
 
+/** Text drawn by the browser, which shapes any script, as a PNG data URL: typed marks in italic ink, values in black. */
+function drawText(text: string, typed: boolean): string | null {
+  const c = document.createElement("canvas");
+  const g = c.getContext("2d");
+  if (!g) return null;
+  const font = `${typed ? "italic " : ""}48px sans-serif`;
+  g.font = font;
+  c.width = Math.min(2000, Math.max(20, Math.ceil(g.measureText(text).width) + 16));
+  c.height = 72;
+  g.font = font;
+  // ui-lint-allow raw-color: ink printed on the PDF (the server stamps typed marks in this blue), not a colour of the page
+  g.fillStyle = typed ? "#14338c" : "#000000";
+  g.textBaseline = "middle";
+  g.fillText(text, 8, 36);
+  return c.toDataURL("image/png");
+}
+
 function Frame({ children }: { children: ReactNode }) {
   const workspace = bootstrap()?.workspace.name;
   return (
@@ -346,6 +363,26 @@ export function Ready({
   const [problems, setProblems] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // A step with a provider comes first (who you are), and for a digital signature it is the signature itself.
+  const provider = view.provider ?? null;
+  const viaProvider = provider !== null && (provider.digital || provider.next === 1);
+  const [providerError, setProviderError] = useState<string | null>(null);
+  const returned = new URLSearchParams(window.location.search).get("provider");
+  const startProvider = async () => {
+    setBusy(true);
+    setProviderError(null);
+    try {
+      const r = await call("/provider/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const body = await r.json().catch(() => null);
+      if (r.ok && typeof body?.redirect === "string") return window.location.assign(body.redirect);
+      if (r.status === 404 || r.status === 410) return onChange(classify(r.status, body, hasCode));
+      setProviderError(sentence(body?.message ?? "") || tr("Something went wrong ({status}).", { status: r.status }));
+    } catch {
+      setProviderError(offline());
+    } finally {
+      setBusy(false);
+    }
+  };
   const done = progress(tasks, entry);
   const everything = complete(tasks, entry);
   const touched = !!entry.signature || !!entry.initials || Object.keys(entry.values).length > 0;
@@ -399,6 +436,7 @@ export function Ready({
   };
 
   const primary = () => {
+    if (viaProvider) return void startProvider();
     if (target) activate(target);
     else setDialog({ kind: "review" });
   };
@@ -426,7 +464,7 @@ export function Ready({
     setBusy(true);
     setError(null);
     try {
-      const r = await call("/sign", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(signBody(fields, entry)) });
+      const r = await call("/sign", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(signBody(fields, entry, { name: signer.name, draw: drawText })) });
       const body = await r.json().catch(() => null);
       if (r.ok) return onSigned(typeof body?.request_status === "string" ? body.request_status : null);
       if (r.status === 422) {
@@ -469,7 +507,11 @@ export function Ready({
   const sender = [request.sender.name, request.sender.organization].filter(Boolean).join(" · ");
   const first = (name || "").split(/\s+/)[0];
   const inOrder = request.signing_mode !== "Parallel";
-  const label = actionLabel(target);
+  const label = !viaProvider
+    ? actionLabel(target)
+    : provider.next === 1
+      ? tr("Confirm who you are with {name}", { name: provider.name ?? "" })
+      : tr("Approve your signature with {name}", { name: provider.name ?? "" });
   const markTask = dialog?.kind === "mark" ? dialog.which : null;
   const textTask = dialog?.kind === "text" ? tasks.find((t) => t.key === dialog.key) : undefined;
 
@@ -602,7 +644,7 @@ export function Ready({
               </>
             )}
           </dl>
-          <ol className="sg-steps">
+          {!provider?.digital && <ol className="sg-steps">
             {tasks.map((t) => {
               const isCur = target?.key === t.key;
               const ok = isDone(t, entry);
@@ -624,7 +666,26 @@ export function Ready({
                 </li>
               );
             })}
-          </ol>
+          </ol>}
+          {viaProvider && (
+            <div className="sg-provider">
+              <p>
+                {provider.next === 1
+                  ? tr("First confirm who you are with {name}: you go there and come back here.", { name: provider.name ?? "" })
+                  : tr("{name} makes your signature digitally, with your own certificate: you approve it there and come back here.", { name: provider.name ?? "" })}
+              </p>
+              {returned && returned !== "done" && (
+                <Alert tone="error">
+                  {returned === "refused"
+                    ? tr("It was not confirmed. You can try again.")
+                    : returned === "later"
+                      ? tr("It could not be reached. Try again in a moment.")
+                      : tr("That took too long, or the document changed meanwhile. Start again.")}
+                </Alert>
+              )}
+              {providerError && <Alert tone="error">{isolate(providerError)}</Alert>}
+            </div>
+          )}
           <div className="sg-primary">
             <Button variant="primary" onClick={primary}>
               {isolate(label)}
@@ -635,7 +696,13 @@ export function Ready({
             {tr("This link is yours alone: signing with it is recorded as you. Please don't forward it.")}
           </p>
           <p className="sg-kind">
-            <Info size={14} aria-hidden="true" /> <span>{tr("An electronic signature with an audit trail, not a certificate-based one.")}</span>{isolate(" ")}
+            <Info size={14} aria-hidden="true" />{" "}
+            <span>
+              {provider?.digital
+                ? tr("A digital signature made with your own certificate through {name}.", { name: provider.name ?? "" })
+                : tr("An electronic signature with an audit trail, not a certificate-based one.")}
+            </span>
+            {isolate(" ")}
             <button type="button" className="link-btn" onClick={() => setDialog({ kind: "about", back: null })}>
               {tr("What this means")}
             </button>
@@ -831,7 +898,7 @@ export function Ready({
       </Dialog>
 
       <DeclineDialog open={dialog?.kind === "decline"} onClose={() => setDialog(null)} onDecline={decline} />
-      <AboutDialog open={dialog?.kind === "about"} onClose={() => setDialog(dialog?.kind === "about" ? dialog.back : null)} />
+      <AboutDialog open={dialog?.kind === "about"} onClose={() => setDialog(dialog?.kind === "about" ? dialog.back : null)} provider={provider} />
     </div>
   );
 }
@@ -1056,7 +1123,16 @@ export function DeclineDialog({ open, onClose, onDecline }: { open: boolean; onC
   );
 }
 
-export function AboutDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function AboutDialog({ open, onClose, provider }: { open: boolean; onClose: () => void; provider?: { name?: string | null; digital: boolean } | null }) {
+  if (provider?.digital) {
+    return (
+      <Dialog open={open} onClose={onClose} title={tr("What kind of signature this is")} footer={<Button variant="primary" onClick={onClose}>{tr("Got it")}</Button>}>
+        <div className="stack sg-about" style={{ gap: 10 }}>
+          <p>{tr("This is a digital signature made with your own certificate through {name}: you approve it there, and a PDF reader can check it. Sign checks that the certificate is yours (your e-mail address) and that it comes from an authority the sender's workspace trusts; whether that authority is a qualified one decides if the signature is advanced or qualified. Sign does not check whether a certificate was revoked. Sign records each step and seals the certificate of completion.", { name: provider.name ?? "" })}</p>
+        </div>
+      </Dialog>
+    );
+  }
   return (
     <Dialog open={open} onClose={onClose} title={tr("What kind of signature this is")} footer={<Button variant="primary" onClick={onClose}>{tr("Got it")}</Button>}>
       <div className="stack sg-about" style={{ gap: 10 }}>
@@ -1064,7 +1140,7 @@ export function AboutDialog({ open, onClose }: { open: boolean; onClose: () => v
           {placed(tr("This is an {p1}. When you sign, Sign records that you agreed, when, and from which browser, and seals the finished PDF with an extra page that lists those steps. If the file is changed afterwards, a check of it shows."), { p1: <strong>{tr("electronic signature with an audit trail")}</strong> })}
         </p>
         <p>
-          {placed(tr("It is {p1} a PAdES signature, and not an advanced or qualified electronic signature. The PDF carries no certificate that a PDF reader can validate, and you are identified by your personal link (and your access code, if you were given one), not by an identity check."), { p1: <strong>{tr("not")}</strong> })}
+          {placed(tr("It is {p1} a PAdES signature of your own, and not an advanced or qualified electronic signature: the finished PDF carries the workspace's digital seal, which shows any later change to the file but does not say who signed it, and you are identified by your personal link (and your access code, if you were given one), not by an identity check."), { p1: <strong>{tr("not")}</strong> })}
         </p>
         <p>
           {tr("Many agreements can be signed this way; whether it is enough for yours is for you and the sender to decide. If a law or the other side needs a qualified signature, don't sign here.")}

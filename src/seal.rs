@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// Hours after the last signature after which a seal is made without the time-stamping authority's stamp.
+pub const UNSTAMPED_AFTER_HOURS: i64 = 24;
+
 /// A request an older release let complete without its seal (the database now refuses it, `sign_completed_is_sealed`,
 /// but rows from before are not checked): Completed, with no sealed PDF or no hash of it.
 pub fn legacy(doc: &Doc) -> bool {
@@ -44,7 +47,15 @@ pub async fn seal(k: &Kernel, tenant: Uuid, request: Uuid) -> Result<bool> {
         return Ok(false);
     }
     let trail = event::list(&mut tx, tenant, request).await?;
-    let settings = settings::load(k, &sys, &mut tx).await?;
+    let mut settings = settings::load(k, &sys, &mut tx).await?;
+    // A day after the last signature with the seal still not made (the time-stamping authority out of reach), the seal is
+    // made without a time stamp, and the certificate says so: a document is never held back for ever by the authority.
+    // ponytail: past the day the authority is not tried again even if it is back; try it first if that matters.
+    let last_signed = rows(&doc, "signers").iter().filter_map(|r| time(r, "signed_at")).max();
+    if settings.timestamp_connection.is_some() && last_signed.is_some_and(|t| now() - t > chrono::Duration::hours(UNSTAMPED_AFTER_HOURS)) {
+        tracing::warn!(tenant = %tenant, %request, "sealing without a time stamp: the authority was out of reach for a day");
+        settings.timestamp_connection = None;
+    }
     let sender = notice::sender_of(&mut tx, tenant, &doc).await?;
     // The workspace's seal key (made now if this is the first seal), unless it chose none.
     let digital = match crate::seal_key::load(k, &mut tx, tenant).await {
@@ -63,7 +74,7 @@ pub async fn seal(k: &Kernel, tenant: Uuid, request: Uuid) -> Result<bool> {
     } else {
         Err(Error::invalid("the request is Completed without every signature; a person must look at it"))
     };
-    let Built { file, sealed, extra } = match built {
+    let Built { file, sealed, extra, certificate } = match built {
         Ok(v) => v,
         Err(e) => {
             failed(k, &sys, &doc, &e).await;
@@ -73,12 +84,12 @@ pub async fn seal(k: &Kernel, tenant: Uuid, request: Uuid) -> Result<bool> {
     let sha = hex::encode(Sha256::digest(&sealed.bytes));
     let details =
         format!("Sealed PDF SHA-256 {sha} ({} pages); signed document SHA-256 {} (its first {} bytes)", sealed.pages, sealed.signed_sha256, sealed.signed_len);
-    let done = with_retry(|| complete(k, &sys, request, file, &extra, &sha, &details, completed_at)).await;
+    let done = with_retry(|| complete(k, &sys, request, file, &extra, certificate.as_ref(), &sha, &details, completed_at)).await;
     match done {
         Ok(true) => Ok(true),
         Ok(false) => {
             // Sealed meanwhile by someone else: drop this copy's record.
-            for f in std::iter::once(file).chain(extra.iter().map(|e| e.file)) {
+            for f in std::iter::once(file).chain(extra.iter().map(|e| e.file)).chain(certificate.iter().map(|c| c.0)) {
                 let _ = k.delete_file(&sys, f).await;
             }
             Ok(false)
@@ -103,6 +114,8 @@ struct Built {
     file: Uuid,
     sealed: pdf::Sealed,
     extra: Vec<Extra>,
+    /// A digitally signed request's certificate of completion, a PDF of its own, and its SHA-256.
+    certificate: Option<(Uuid, String)>,
 }
 
 /// One more document, signed: its row, the stored file and that file's SHA-256 (and, for the certificate, what it was).
@@ -127,6 +140,9 @@ async fn build(
     completed_at: DateTime<Utc>,
     digital: Option<crate::seal_key::SealKey>,
 ) -> Result<Built> {
+    if crate::provider::digital(doc) {
+        return build_digital(k, sys, doc, trail, settings, sender, completed_at, digital).await;
+    }
     let docs = document::documents(doc);
     let main = docs.iter().find(|d| d.n == 1).ok_or_else(|| Error::invalid("the request has no document"))?;
     let read = |d: &document::DocRef| {
@@ -140,10 +156,7 @@ async fn build(
             Ok(bytes)
         }
     };
-    let store = |name: String, bytes: Vec<u8>| async move {
-        let stored = k.store_file(sys, None, &name, "application/pdf", &bytes).await?;
-        stored.get("id").and_then(|v| v.as_str()).and_then(|v| v.parse::<Uuid>().ok()).ok_or_else(|| Error::internal("stored file without id"))
-    };
+    let store = |name: String, bytes: Vec<u8>| store_pdf(k, sys, name, bytes);
     let mut extra: Vec<Extra> = Vec::new();
     for d in docs.iter().filter(|d| d.n > 1) {
         let original = read(d).await?;
@@ -173,27 +186,118 @@ async fn build(
     // The digital seal, the last revision: the workspace's signature over the whole file, the audit trail embedded, and
     // (outside any transaction) the time-stamping authority's stamp of the signature when the workspace uses one.
     if let Some(digital) = digital {
-        let json = serde_json::to_vec(&trail_json(trail)).map_err(|e| Error::internal(e.to_string()))?;
         let bytes = std::mem::take(&mut sealed.bytes);
-        let begun = tokio::task::spawn_blocking(move || crate::pades::begin(&bytes, &digital, &json, completed_at))
-            .await
-            .map_err(|_| Error::internal("sealing the PDF failed"))?
-            .map_err(Error::invalid)?;
-        let token = match &settings.timestamp_connection {
-            Some(connection) => Some(crate::tsa::stamp(k, sys, connection, &crate::tsa::imprint_of(begun.signature())).await?.0),
-            None => None,
-        };
-        sealed.bytes = begun.finish(token.as_deref()).map_err(Error::invalid)?;
+        sealed.bytes = workspace_seal(k, sys, bytes, trail, settings, completed_at, digital).await?;
     }
     let title: String = s(doc, "title").unwrap_or("document").chars().filter(|c| c.is_alphanumeric() || " -_.,()".contains(*c)).take(100).collect();
     let name = format!("{} - signed.pdf", if title.trim().is_empty() { s(doc, "number").unwrap_or("document") } else { title.trim() });
     let file = store(name, sealed.bytes.clone()).await?;
-    Ok(Built { file, sealed, extra })
+    Ok(Built { file, sealed, extra, certificate: None })
+}
+
+async fn store_pdf(k: &Kernel, sys: &Ctx, name: String, bytes: Vec<u8>) -> Result<Uuid> {
+    let stored = k.store_file(sys, None, &name, "application/pdf", &bytes).await?;
+    stored.get("id").and_then(|v| v.as_str()).and_then(|v| v.parse::<Uuid>().ok()).ok_or_else(|| Error::internal("stored file without id"))
+}
+
+/// The workspace seal's signature (and time stamp) on `bytes`, when the workspace has a seal: its certification, the audit
+/// trail embedded.
+async fn workspace_seal(
+    k: &Kernel,
+    sys: &Ctx,
+    bytes: Vec<u8>,
+    trail: &[event::Row],
+    settings: &settings::Settings,
+    at: DateTime<Utc>,
+    seal: crate::seal_key::SealKey,
+) -> Result<Vec<u8>> {
+    let json = serde_json::to_vec(&trail_json(trail)).map_err(|e| Error::internal(e.to_string()))?;
+    let begun = tokio::task::spawn_blocking(move || crate::pades::begin(&bytes, &seal, &json, at))
+        .await
+        .map_err(|_| Error::internal("sealing the PDF failed"))?
+        .map_err(Error::invalid)?;
+    let token = match &settings.timestamp_connection {
+        Some(connection) => Some(crate::tsa::stamp(k, sys, connection, &crate::tsa::imprint_of(begun.signature())).await?.0),
+        None => None,
+    };
+    begun.finish(token.as_deref()).map_err(Error::invalid)
+}
+
+/// An Advanced or Qualified request: the signed document is the working file as the last signer left it (its pages carry
+/// every signer's digital signature and never change); the certificate of completion is a PDF of its own, which the
+/// workspace seals.
+#[allow(clippy::too_many_arguments)]
+async fn build_digital(
+    k: &Kernel,
+    sys: &Ctx,
+    doc: &Doc,
+    trail: &[event::Row],
+    settings: &settings::Settings,
+    sender: Option<(String, String)>,
+    completed_at: DateTime<Utc>,
+    digital: Option<crate::seal_key::SealKey>,
+) -> Result<Built> {
+    let file = s(doc, "working_document").and_then(document::file_id).ok_or_else(|| Error::invalid("no digital signature is on the request"))?;
+    let bytes = document::bytes(k, sys.tenant, file).await.map_err(|e| Error::invalid(format!("the signed document cannot be read: {e}")))?;
+    let sha = hex::encode(Sha256::digest(&bytes));
+    if Some(sha.as_str()) != s(doc, "working_sha256") {
+        return Err(Error::invalid("the signed document no longer matches its SHA-256"));
+    }
+    let pages = pdf::inspect(&bytes).map_err(Error::invalid)?.len();
+    let note = match &digital {
+        Some(d) => Some(SealNote { subject: d.subject(), certificate_sha256: d.certificate_sha256()?, stamped: settings.timestamp_connection.is_some() }),
+        None => None,
+    };
+    let mut cert = Certificate::new(doc, trail, settings, sender, completed_at, vec![], note);
+    cert.separate = true;
+    let level = s(doc, "signature_level").unwrap_or("Advanced");
+    if let Some(h) = cert.head.iter_mut().find(|(k, _)| k == "Kind of signature") {
+        h.1 = format!(
+            "{level} electronic signature: each signer signed the document digitally, with their own certificate, through the trust service {}.",
+            s(doc, "signing_provider").unwrap_or_default()
+        );
+    }
+    let footer = cert.footer.clone();
+    let paras = cert.paras(bytes.len(), &sha);
+    let mut certificate = tokio::task::spawn_blocking(move || pdf::certificate_only(&paras, &footer))
+        .await
+        .map_err(|_| Error::internal("writing the certificate failed"))?
+        .map_err(Error::invalid)?;
+    if let Some(d) = digital {
+        certificate = workspace_seal(k, sys, certificate, trail, settings, completed_at, d).await?;
+    }
+    let title: String = s(doc, "title").unwrap_or("document").chars().filter(|c| c.is_alphanumeric() || " -_.,()".contains(*c)).take(100).collect();
+    let title = if title.trim().is_empty() { s(doc, "number").unwrap_or("document").to_string() } else { title.trim().to_string() };
+    let cert_sha = hex::encode(Sha256::digest(&certificate));
+    let cert_file = store_pdf(k, sys, format!("{title} - certificate.pdf"), certificate).await?;
+    let sealed_file = match store_pdf(k, sys, format!("{title} - signed.pdf"), bytes.clone()).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = k.delete_file(sys, cert_file).await;
+            return Err(e);
+        }
+    };
+    Ok(Built {
+        file: sealed_file,
+        sealed: pdf::Sealed { bytes, signed_len: 0, signed_sha256: sha, pages },
+        extra: vec![],
+        certificate: Some((cert_file, cert_sha)),
+    })
 }
 
 /// Completes the request with the stored sealed PDF, if it is still ready.
 #[allow(clippy::too_many_arguments)]
-async fn complete(k: &Kernel, sys: &Ctx, request: Uuid, file: Uuid, extra: &[Extra], sha: &str, details: &str, at: DateTime<Utc>) -> Result<bool> {
+async fn complete(
+    k: &Kernel,
+    sys: &Ctx,
+    request: Uuid,
+    file: Uuid,
+    extra: &[Extra],
+    certificate: Option<&(Uuid, String)>,
+    sha: &str,
+    details: &str,
+    at: DateTime<Utc>,
+) -> Result<bool> {
     let mut tx = k.db.tenant_tx(sys.tenant).await?;
     let doc = crate::lock_request(k, sys, &mut tx, request).await?;
     if !ready(&doc) {
@@ -219,6 +323,11 @@ async fn complete(k: &Kernel, sys: &Ctx, request: Uuid, file: Uuid, extra: &[Ext
         .await?;
     }
     let mut patch = json!({"sealed_document": format!("/files/{file}"), "sealed_sha256": sha, "seal_error": null});
+    if let Some((cert, cert_sha)) = certificate {
+        document::freeze(&mut tx, sys.tenant, *cert, ev).await?;
+        patch["certificate_document"] = json!(format!("/files/{cert}"));
+        patch["certificate_sha256"] = json!(cert_sha);
+    }
     if !old {
         patch["status"] = json!("Completed");
         patch["completed_at"] = json!(ts(at));
@@ -327,6 +436,7 @@ pub fn stamps(doc: &Doc, document_no: usize) -> std::result::Result<Vec<Stamp>, 
             // (the certificate lists it).
             Some("Radio") => value.is_some().then_some(Mark::Check),
             Some("Attachment") => None,
+            // A value is stamped as typed (a value the PDF's fonts cannot show waits for an embedded font).
             _ => value.map(|v| Mark::Text(v.to_string())),
         };
         let mut rect = (coord(&f, "x"), coord(&f, "y"), coord(&f, "width"), coord(&f, "height"));
@@ -357,6 +467,8 @@ struct Certificate {
     more: Vec<(usize, String, String, String)>,
     /// Whether the file carries the workspace's digital seal.
     sealed: bool,
+    /// A certificate of its own (a digitally signed request): the signed document is a separate file.
+    separate: bool,
     events: Vec<String>,
     footer: String,
 }
@@ -413,11 +525,17 @@ impl Certificate {
                     _ if crate::request::copy_only(r) => [who, "Received a copy; signed nothing".into(), String::new()],
                     Some("Not Needed") => [who, "Did not sign: another signer of their group signed".into(), String::new()],
                     _ => {
-                        let method = if s(r, "signature_image").is_some() { "signature drawn" } else { "signature typed" };
+                        let method = match s(r, "certificate_subject") {
+                            Some(subject) => format!("signed digitally, certificate {subject}, issued by {}", s(r, "certificate_issuer").unwrap_or("-")),
+                            None if s(r, "signature_image").is_some() && s(r, "signature_text").is_none() => "signature drawn".into(),
+                            None if s(r, "signature_image").is_some() => "signature typed, drawn by the signer's browser".into(),
+                            None => "signature typed".into(),
+                        };
                         let code = if s(r, "access_code_hash").is_some() { " · access code verified" } else { "" };
                         let identity = match s(r, "identity_channel") {
                             Some("email") => " · one-time code sent to their e-mail address confirmed",
                             Some("text") => " · one-time code sent to their phone confirmed",
+                            Some("provider") if s(r, "certificate_subject").is_none() => " · identity confirmed by the identity provider",
                             _ => "",
                         };
                         let hosted = match s(r, "hosted_by") {
@@ -488,6 +606,7 @@ impl Certificate {
             attached,
             more,
             sealed: digital.is_some(),
+            separate: false,
             events,
             footer: format!("{number} · {title}"),
         }
@@ -502,17 +621,18 @@ impl Certificate {
         p.push(Para::new("Document integrity", 12.0).before(14.0));
         p.push(Para::new(format!("Original document SHA-256: {}", self.original_sha), 9.0).before(2.0));
         p.push(Para::new(format!("Signed document SHA-256: {sha}"), 9.0).before(2.0));
-        p.push(
-            Para::new(
-                format!(
-                    "The signed document is the first {len} bytes of this file: the original pages with every signer's entries, before this certificate. \
-                     Check it with: head -c {len} file.pdf | sha256sum"
-                ),
-                8.0,
+        let how = if self.separate {
+            format!(
+                "The signed document is the PDF delivered with this certificate ({len} bytes); every signer's digital signature is in it, and its pages \
+                 never change. Check it with: sha256sum file.pdf"
             )
-            .muted()
-            .indent(12.0),
-        );
+        } else {
+            format!(
+                "The signed document is the first {len} bytes of this file: the original pages with every signer's entries, before this certificate. \
+                 Check it with: head -c {len} file.pdf | sha256sum"
+            )
+        };
+        p.push(Para::new(how, 8.0).muted().indent(12.0));
         for (n, name, original, signed) in &self.more {
             p.push(Para::new(format!("Document {n}: {name}"), 9.0).before(6.0));
             p.push(Para::new(format!("Original SHA-256: {original}"), 8.5).before(1.0).indent(12.0));

@@ -29,6 +29,7 @@ pub async fn run(k: &Kernel, tenant: Uuid) -> Result<()> {
         ("bulk sending", crate::bulk::send_due(k, &ctx).await),
         ("sealing", reseal(k, &ctx).await),
         ("seal check", check_seals(k, &ctx).await),
+        ("provider steps", crate::provider::forget_stale(k, &ctx).await),
     ];
     for (step, outcome) in steps {
         match outcome {
@@ -182,7 +183,7 @@ async fn reseal(k: &Kernel, ctx: &Ctx) -> Result<usize> {
 /// Once no Completed request lacks its seal, has the database check `sign_completed_is_sealed` over the rows that were
 /// there before it was added (`not valid`, `sql/002`). The check only reads (it holds no write), a second run finds nothing
 /// to do, and while one such request is left it waits.
-async fn check_seals(k: &Kernel, ctx: &Ctx) -> Result<usize> {
+pub(crate) async fn check_seals(k: &Kernel, ctx: &Ctx) -> Result<usize> {
     let mut tx = k.db.tenant_tx(ctx.tenant).await?;
     let unchecked: bool = sqlx::query_scalar(
         "select exists (select 1 from pg_constraint where conname = 'sign_completed_is_sealed' and conrelid = 'e_sign_request'::regclass and not convalidated)",

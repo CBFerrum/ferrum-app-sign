@@ -25,7 +25,7 @@ lopdf = { version = "0.45", default-features = false }
 # Drawn signatures arrive as PNG: decoded to raw pixels for a PDF image XObject.
 png = "0.18"
 chrono-tz = { version = "0.10", default-features = false }
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["oid"] }
 hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
@@ -36,6 +36,14 @@ der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"] }
 x509-cert = { version = "0.2", default-features = false, features = ["std", "pem"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem", "std"] }
 p384 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem", "std"] }
+# A remote signing service's RSA signatures are VERIFIED, and that is all this crate is for (approved by the lead, 2 Dec):
+# never signing and never decrypting with a private key (the advisory RUSTSEC-2023-0071 is about private-key operations;
+# Sign's own keys are P-256/P-384). Already in the platform's lock.
+rsa = { version = "0.9", default-features = false, features = ["std"] }
+# A trust service's certificate chain is validated to the connection's trust anchors (dates, issuers' signatures, CA
+# constraints, RSA of at least 2048 bits) by rustls-webpki, already in the platform's lock (TLS); revocation is not checked.
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "alloc", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 # PDF parsing and Argon2 run on the blocking pool.
 tokio = { version = "1.45", features = ["rt"] }
 
