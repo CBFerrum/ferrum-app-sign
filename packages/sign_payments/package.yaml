@@ -1,0 +1,17 @@
+package: sign_payments
+version: 0.1.0
+label: Sign payment at signing
+description: A signature request can collect a payment - the paying signer authorises it before signing, and it is taken when the last signer has signed or released when the request ends without that.
+depends: [sign, payments]
+field_prefix: spay_
+# Payments' operations it calls through the platform's gate (src/payments.rs), at the versions it was built for.
+uses:
+  - {capability: payments.payment_intent.create, version: "^0.1"}
+  - {capability: payments.payment_intent.read, version: "^0.1"}
+  - {capability: payments.payment_intent.capture, version: "^0.1"}
+  - {capability: payments.payment_intent.void, version: "^0.1"}
+  - {capability: payments.payment_account.read, version: "^0.1"}
+overlays:
+  - entity: SignRequest
+    ops:
+      - {op: add_field, column: true, field: {name: spay_account, type: link, to: PaymentAccount, label: Payment Account, description: "The payment account the paying signer pays through; the amount is in its currency. It must be able to hold a payment until captured"}}

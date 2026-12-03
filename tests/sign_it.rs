@@ -22,6 +22,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// A programmable payment provider (Payments' own stand-in, tests/common of ferrum-app-payments), for payment at signing.
+#[path = "common/fakepay.rs"]
+mod fakepay;
+
 const PASSWORD: &str = "Correct-Horse-9";
 
 fn obj(v: Value) -> Doc {
@@ -580,11 +584,11 @@ async fn scenario() {
     sqlx::raw_sql("drop schema if exists vault cascade; drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
     ferrum_kernel::vault::open(&db, opener(&url), false).await.expect("the vault");
     let mut packages = ferrum_domain::packages().expect("platform packages");
-    packages.extend(ferrum_app_sign::packages().expect("app packages"));
+    packages.extend(sign_packages(false));
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
-    let sign_packages: Vec<String> = ferrum_app_sign::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+    let sign_packages: Vec<String> = sign_packages(false).iter().map(|p| p.name().to_string()).collect();
     let mut sign = None;
     hooks.app("sign", &sign_packages, |h| {
         ferrum_app_sign::register(h);
@@ -1405,19 +1409,41 @@ async fn boot_with(settings: KernelSettings, extra: Vec<ferrum_meta::Package>) -
     boot_mailed(settings, extra, None).await
 }
 
+/// Sign's packages: its Payments connector (which depends on Payments) only with `payments`.
+fn sign_packages(payments: bool) -> Vec<ferrum_meta::Package> {
+    ferrum_app_sign::packages().expect("app packages").into_iter().filter(|p| payments || p.name() != "sign_payments").collect()
+}
+
 /// [`boot_with`] on a server that has a mailer.
 async fn boot_mailed(settings: KernelSettings, extra: Vec<ferrum_meta::Package>, mail: Option<Arc<TestMailer>>) -> T {
+    boot_full(settings, extra, mail, false).await
+}
+
+/// [`boot_mailed`]; with `payments`, also ERP and Payments (registered as the server does) and Sign's Payments connector.
+async fn boot_full(settings: KernelSettings, extra: Vec<ferrum_meta::Package>, mail: Option<Arc<TestMailer>>, payments: bool) -> T {
     let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
     let db = Db::connect(DbConfig { url: url.clone(), max_connections: 16, ..Default::default() }).await.expect("connect");
     sqlx::raw_sql("drop schema if exists vault cascade; drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
     ferrum_kernel::vault::open(&db, opener(&url), false).await.expect("the vault");
     let mut packages = ferrum_domain::packages().expect("platform packages");
-    packages.extend(ferrum_app_sign::packages().expect("app packages"));
+    if payments {
+        packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
+        packages.extend(ferrum_app_payments::packages().expect("Payments' packages"));
+    }
+    packages.extend(sign_packages(payments));
     let names: Vec<String> = extra.iter().map(|p| p.name().to_string()).collect();
     packages.extend(extra);
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
-    let sign_packages: Vec<String> = ferrum_app_sign::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+    if payments {
+        let erp_packages: Vec<String> = ferrum_app_erp::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.app("erp", &[], ferrum_app_erp::register);
+        hooks.own("erp", &erp_packages);
+        let payments_packages: Vec<String> = ferrum_app_payments::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.app("payments", &[], ferrum_app_payments::register);
+        hooks.own("payments", &payments_packages);
+    }
+    let sign_packages: Vec<String> = sign_packages(payments).iter().map(|p| p.name().to_string()).collect();
     let mut sign = None;
     hooks.app("sign", &sign_packages, |h| {
         ferrum_app_sign::register(h);
@@ -1437,6 +1463,9 @@ async fn boot_mailed(settings: KernelSettings, extra: Vec<ferrum_meta::Package>,
     ferrum_domain::reports::set_sources(reports).expect("Sign's reports");
     let mailer = mail.clone().map(|m| m as Arc<dyn ferrum_kernel::Mailer>);
     let k = Kernel::boot(db, Catalog::from_packages(packages).expect("catalog"), hooks, settings, mailer).await.expect("boot");
+    if payments {
+        ferrum_domain::maintenance(&k).await.expect("partitions");
+    }
     let store = Arc::new(MemStore::default());
     k.set_file_store(store.clone());
     T { k, store, sign: sign.expect("Sign's handle"), apps }
@@ -4034,4 +4063,334 @@ async fn latin_value() {
     assert!(seen.lock().unwrap().paths.is_empty(), "no call to the PDF service");
     let row = greeting_row(&t, &asha, id).await;
     assert!(row["value"] == json!("Hello") && row["value_file"].is_null(), "{row}");
+}
+
+// ───────────────────────────── S11-G8: payment at signing ─────────────────────────────
+
+/// A person's context as a request at a screen makes it, the step-up just taken (Payments' tests' `request_for`).
+async fn at_screen(t: &T, of: &Ctx) -> Ctx {
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    let entry = Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Token });
+    let c = t.k.request_ctx_as(of.tenant, of.user, None, "it".into(), &entry, true).await.expect("a request's context");
+    Ctx { proof: ferrum_kernel::controls::Proof::Person { at: Some(chrono::Utc::now()), staff: true }, ..c }
+}
+
+/// The stand-in provider's description (Payments' tests' `description`), its address filled in.
+fn fakepay_description(fake: &fakepay::Fake) -> Value {
+    let text = include_str!("common/fakepay.yaml");
+    let files: std::collections::BTreeMap<String, String> =
+        [("package.yaml".to_string(), format!("package: fakepay\nversion: 0.1.0\n{text}"))].into_iter().collect();
+    let pkg = ferrum_meta::catalog::load_package_files(&files).expect("fakepay.yaml");
+    serde_json::from_str(&pkg.manifest.connections[0]["description"].to_string().replace("BASE", &fake.base())).unwrap()
+}
+
+/// The provider's id of a payment's attempt (Payments' tests' `chosen`).
+fn chosen(pi: Uuid, attempt: i32) -> String {
+    let a = |n: i32| b"0123456789abcdefghijklmnopqrstuvwxyz"[n as usize] as char;
+    let mut out = format!("fp{}{}", a(attempt / 36), a(attempt % 36));
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &b in pi.as_bytes() {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(b"abcdefghijklmnopqrstuvwxyz234567"[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    out.push(b"abcdefghijklmnopqrstuvwxyz234567"[((buf << (5 - bits)) & 31) as usize] as char);
+    out
+}
+
+/// Payment at signing's world: a workspace with ERP, Payments and Sign's connector; its company, a stand-in provider, an
+/// account that holds a payment until it is captured (`holding`) and a manual one (`manual`); Asha sends, Mira manages
+/// payments.
+struct Shop {
+    acme: Tenant,
+    asha: Ctx,
+    mira: Ctx,
+    fake: fakepay::Fake,
+    holding: Uuid,
+    manual: Uuid,
+}
+
+impl T {
+    /// Runs the queued jobs until none is left.
+    async fn jobs(&self) {
+        for _ in 0..50 {
+            if self.k.run_jobs_once(8).await.expect("jobs") == 0 {
+                return;
+            }
+        }
+        panic!("jobs did not settle");
+    }
+
+    /// Hands every pending event to its sinks.
+    async fn dispatch(&self) {
+        while self.k.dispatch_outbox_once().await.unwrap_or(0) > 0 {}
+    }
+
+    /// A request for Pat (who pays `amount` through `account`) and Oli, both at once, sent: its id and both links.
+    async fn paid_request(&self, w: &Shop, title: &str, amount: &str, account: Uuid) -> Result<(Uuid, String, String), Error> {
+        let d = json!({"title": title, "document": self.upload(&w.asha, "p.pdf", &contract_pdf(title)).await, "signing_mode": "Parallel",
+            "payment_amount": amount, "payment_role": "Payer", "spay_account": account.to_string(),
+            "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test"}, {"role": "Other", "name": "Oli", "email": "oli@other.test"}],
+            "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50), field("Other", "Signature", "O", 1, 320, 600, 200, 50)]});
+        let id = uid(&self.k.insert(&w.asha, "SignRequest", obj(d)).await.unwrap());
+        let sent = self.k.run_action(&w.asha, "SignRequest", id, "send", json!({})).await?;
+        let link = |role: &str| token_of(sent["signers"].as_array().unwrap().iter().find(|l| l["role"] == json!(role)).unwrap()["url"].as_str().unwrap());
+        Ok((id, link("Payer"), link("Other")))
+    }
+
+    /// The payer asks for their payment page: `(status, answer)`.
+    async fn pay(&self, w: &Shop, token: &str) -> Result<(u16, Value), Error> {
+        self.json(&w.acme, "POST", &format!("/signing/{token}/payment"), None, Some(json!({}))).await
+    }
+
+    /// The payer pays on the stand-in's page; Payments reads it back and its events reach Sign.
+    async fn authorise(&self, w: &Shop, pi: Uuid, attempt: i32) {
+        self.jobs().await;
+        w.fake.pay(&chosen(pi, attempt));
+        self.k.run_action(&w.mira, "PaymentIntent", pi, "sync", Value::Null).await.expect("sync");
+        self.jobs().await;
+        self.dispatch().await;
+    }
+
+    /// The request's payment status and payment.
+    async fn payment_of(&self, w: &Shop, id: Uuid) -> (Value, Option<Uuid>) {
+        let r = self.get(&w.asha, "SignRequest", id).await;
+        (r["payment_status"].clone(), r["payment_ref"].as_str().and_then(|v| v.parse().ok()))
+    }
+}
+
+#[test]
+fn payment_at_signing() {
+    run(paying());
+}
+
+/// S11-G8 (CLOSE REVIEW: money): the signer who pays authorises the payment before signing; it is taken when everyone has
+/// signed, released when the request ends without that, and asked again when the authorisation lapses. Every movement is
+/// read back from Payments, each event taken once, another payment's event changing nothing.
+async fn paying() {
+    let fake = fakepay::Fake::start(&["USD"]).await;
+    let settings = KernelSettings {
+        public_url: Some("https://sign.acme.test".into()),
+        connection_hosts: vec!["127.0.0.1".into()],
+        webhooks_allow_private: true,
+        ..Default::default()
+    };
+    let t = boot_full(settings, vec![], None, true).await;
+    let acme = t.tenant("acme", &["sign", "payments", "sign_payments"], "UTC").await;
+    let admin = at_screen(&t, &acme.admin).await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let mira = at_screen(&t, &t.user(&acme, "mira@acme.test", "Mira Chen", &["Payments Manager"]).await).await;
+    let usd = uid(&t.list(&acme.admin, "Currency", json!({"code": "USD"})).await[0]);
+    let company =
+        uid(&t.k.insert(&acme.admin, "Company", obj(json!({"company_name": "Acme Ltd", "abbr": "ACME", "default_currency": usd}))).await.expect("company"));
+    let bank = uid(&t.list(&acme.admin, "Account", json!({"account_name": "Primary Bank", "company": company})).await[0]);
+    let customer = uid(&t.k.insert(&acme.admin, "Customer", obj(json!({"customer_name": "Globex"}))).await.expect("customer"));
+    let input: ferrum_kernel::connections::ConnectionInput = serde_json::from_value(json!({"name": "fakepay", "label": "fakepay",
+        "description": fakepay_description(&fake), "secrets": {"api_key": "sk_test_1", "webhook_secret": "whsec"}, "enabled": true}))
+    .unwrap();
+    let conn = ferrum_app_payments::save_connection(&t.k, acme.id, None, &input).await.expect("the stand-in provider");
+    let account = |name: &str, conn: Option<Uuid>, capture: &str| {
+        let v = json!({"account_name": name, "company": company, "connection_id": conn.map(|c| c.to_string()), "currency": usd, "capture": capture,
+                       "clearing_account": bank, "default_customer": customer, "instructions": "Pay to account 12345"});
+        let (t, admin) = (&t, &admin);
+        async move { uid(&t.k.insert(admin, "PaymentAccount", obj(v)).await.unwrap_or_else(|e| panic!("account: {e:?}"))) }
+    };
+    let holding = account("Held cards", Some(conn), "Manual").await;
+    let manual = account("Bank transfer", None, "Automatic").await;
+    t.jobs().await;
+    assert_eq!(t.k.get(&acme.admin, "PaymentAccount", holding, false).await.unwrap()["holds_money"], json!(true), "the stand-in's account holds money");
+    let w = Shop { acme, asha, mira, fake, holding, manual };
+    let notices = || {
+        let (t, w) = (&t, &w);
+        async move {
+            t.notifications(&w.acme, &w.asha)
+                .await
+                .into_iter()
+                .map(|(title, body)| format!("{title} {}", body.unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
+    };
+
+    // an_account_that_cannot_hold_money_is_refused_at_send
+    let m = refused(t.paid_request(&w, "Manual", "500.00", w.manual).await, "invalid");
+    assert!(m.contains("this payment account cannot hold a payment until signing completes"), "{m}");
+
+    // the_payer_cannot_sign_before_authorisation
+    let (r1, pat, oli) = t.paid_request(&w, "Lease", "500.00", w.holding).await.expect("sent");
+    let body = json!({"consent": true, "signature": {"text": "Pat"}});
+    let m = refused(t.sign(&w.acme, &pat, None, body.clone()).await, "invalid");
+    assert!(m.contains("pay before you sign"), "{m}");
+    t.sign(&w.acme, &oli, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.expect("the other signer is not held by the payment");
+    let (_, first) = t.pay(&w, &pat).await.expect("a payment page");
+    let url = first["pay_url"].as_str().expect("pay_url").to_string();
+    let (status, pi) = t.payment_of(&w, r1).await;
+    assert_eq!(status, json!("Awaiting"));
+    let pi = pi.expect("the payment");
+    let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi, false).await.unwrap();
+    assert_eq!(
+        (
+            p["capture"].clone(),
+            p["source_entity"].clone(),
+            p["purpose"].clone(),
+            p["amount"].as_str().map(|a| a.trim_end_matches('0').trim_end_matches('.').to_string())
+        ),
+        (json!("Manual"), json!("SignRequest"), json!("signing"), Some("500".to_string())),
+        "{p:?}"
+    );
+    let (_, again) = t.pay(&w, &pat).await.expect("the same page");
+    assert_eq!(again["pay_url"], json!(url), "a payable payment is answered again");
+    let made: i64 = t.scalar(&w.acme, "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text", r1).await;
+    assert_eq!(made, 1, "one payment");
+
+    // an_authorisation_event_repeated_is_harmless
+    t.authorise(&w, pi, 1).await;
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Authorized"));
+    assert_eq!(t.count(&w.acme, r1, "Payment Authorized").await, 1);
+    {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let (topic, entity, record, payload): (String, Option<String>, Option<Uuid>, Value) = sqlx::query_as(
+            "select topic, entity, record_id, payload from outbox where tenant_id = $1 and topic = 'payments.intent_authorized' and record_id = $2 limit 1",
+        )
+        .bind(w.acme.id)
+        .bind(pi)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, &topic, entity.as_deref(), record, payload).await.unwrap();
+        sqlx::query("update outbox set processed_at = null where tenant_id = $1 and topic = 'payments.intent_authorized' and record_id = $2")
+            .bind(w.acme.id)
+            .bind(pi)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    t.dispatch().await;
+    t.dispatch().await;
+    assert_eq!(t.count(&w.acme, r1, "Payment Authorized").await, 1, "the same authorisation, told again, is recorded once");
+
+    // completion_asks_the_capture_and_the_event_marks_it_captured
+    let (_, done) = t.sign(&w.acme, &pat, None, body.clone()).await.expect("the payer signs");
+    assert_eq!(done["request_status"], json!("Completed"));
+    let both: (String, Option<String>) = {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let v = sqlx::query_as("select status, payment_status from e_sign_request where tenant_id = $1 and id = $2")
+            .bind(w.acme.id)
+            .bind(r1)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        v
+    };
+    assert_eq!(both, ("Completed".to_string(), Some("Capturing".to_string())), "completed and the capture asked in one commit");
+    t.jobs().await;
+    t.dispatch().await;
+    t.maintenance(&w.acme).await;
+    t.jobs().await;
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Captured"));
+    let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi, false).await.unwrap();
+    assert!(p["captured_amount"].as_str().is_some_and(|a| a.starts_with("500")), "{p:?}");
+    assert_eq!(w.fake.calls(&format!("POST /payments/{}/capture", chosen(pi, 1))), 1, "one capture at the provider");
+
+    // a_refused_capture_leaves_the_request_completed_and_says_so
+    let (r2, pat2, oli2) = t.paid_request(&w, "Refused", "500.00", w.holding).await.expect("sent");
+    t.sign(&w.acme, &oli2, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.unwrap();
+    t.pay(&w, &pat2).await.expect("a payment page");
+    let pi2 = t.payment_of(&w, r2).await.1.unwrap();
+    t.authorise(&w, pi2, 1).await;
+    w.fake.fault(&format!("POST /payments/{}/capture", chosen(pi2, 1)), fakepay::Fault::Answer(400, json!({"error": {"code": "IR_14", "message": "refused"}})));
+    t.sign(&w.acme, &pat2, None, body.clone()).await.unwrap();
+    t.jobs().await;
+    t.dispatch().await;
+    let r = t.get(&w.asha, "SignRequest", r2).await;
+    assert!(r["status"] == json!("Completed") && r["sealed_document"].is_string(), "the document is completed whatever the payment: {r:?}");
+    assert_eq!(r["payment_status"], json!("Capture Failed"));
+    assert!(notices().await.contains("could not be taken"), "{}", notices().await);
+
+    // decline_voids_the_authorisation
+    let (r3, pat3, oli3) = t.paid_request(&w, "Declined", "500.00", w.holding).await.expect("sent");
+    t.pay(&w, &pat3).await.expect("a payment page");
+    let pi3 = t.payment_of(&w, r3).await.1.unwrap();
+    t.authorise(&w, pi3, 1).await;
+    t.json(&w.acme, "POST", &format!("/signing/{oli3}/decline"), None, Some(json!({"reason": "Not for me"}))).await.expect("declined");
+    assert_eq!(t.payment_of(&w, r3).await.0, json!("Voiding"));
+    t.jobs().await;
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r3).await.0, json!("Voided"));
+    assert_eq!(t.k.get(&acme_admin(&w), "PaymentIntent", pi3, false).await.unwrap()["status"], json!("Voided"));
+
+    // money_after_a_decline_is_returned_by_payments
+    let trail = t.trail(&w.acme, r3).await.len();
+    {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let payload =
+            json!({"intent": pi3.to_string(), "source_entity": "SignRequest", "source_id": r3.to_string(), "purpose": "signing", "status": "Captured"});
+        ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, "payments.intent_late", Some("PaymentIntent"), Some(pi3), payload).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r3).await.0, json!("Voided"), "money after a decline is Payments' to give back");
+    assert_eq!(t.trail(&w.acme, r3).await.len(), trail);
+
+    // a_lapsed_authorisation_asks_again
+    let (r4, pat4, _) = t.paid_request(&w, "Lapsed", "500.00", w.holding).await.expect("sent");
+    t.pay(&w, &pat4).await.expect("a payment page");
+    let pi4 = t.payment_of(&w, r4).await.1.unwrap();
+    t.authorise(&w, pi4, 1).await;
+    w.fake.set(&chosen(pi4, 1), "cancelled");
+    t.k.run_action(&w.mira, "PaymentIntent", pi4, "sync", Value::Null).await.expect("sync");
+    t.jobs().await;
+    t.dispatch().await;
+    let r = t.get(&w.asha, "SignRequest", r4).await;
+    assert_eq!((r["payment_status"].clone(), r["payment_attempt"].clone()), (json!("Lapsed"), json!(1)), "{r:?}");
+    refused(t.sign(&w.acme, &pat4, None, body.clone()).await, "invalid");
+    let (_, again) = t.pay(&w, &pat4).await.expect("a new payment page");
+    let pi4b = t.payment_of(&w, r4).await.1.unwrap();
+    assert!(pi4b != pi4 && again["pay_url"].is_string(), "a new payment, under the attempt's key");
+    let made: i64 = t.scalar(&w.acme, "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text", r4).await;
+    assert_eq!(made, 2);
+
+    // a_payment_of_another_request_changes_nothing
+    let (r5, pat5, _) = t.paid_request(&w, "Foreign", "500.00", w.holding).await.expect("sent");
+    t.pay(&w, &pat5).await.expect("a payment page");
+    let pi5 = t.payment_of(&w, r5).await.1.unwrap();
+    t.jobs().await;
+    w.fake.pay(&chosen(pi5, 1));
+    t.k.run_action(&w.mira, "PaymentIntent", pi5, "sync", Value::Null).await.expect("sync");
+    t.jobs().await;
+    {
+        // Its own events are held back: only another payment's event reaches Sign.
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        sqlx::query("update outbox set processed_at = now() where tenant_id = $1 and record_id = $2 and processed_at is null")
+            .bind(w.acme.id)
+            .bind(pi5)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let payload = json!({"intent": Uuid::now_v7().to_string(), "source_entity": "SignRequest", "source_id": r5.to_string(), "purpose": "signing", "status": "Authorized"});
+        ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, "payments.intent_authorized", Some("PaymentIntent"), None, payload).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r5).await.0, json!("Awaiting"), "another payment's event moves nothing");
+
+    // without_the_connector_a_payment_request_is_refused_at_send
+    let globex = t.tenant("globex", &["sign"], "UTC").await;
+    let gina = t.user(&globex, "gina@globex.test", "Gina", &["Sign User"]).await;
+    let d = json!({"title": "No connector", "document": t.upload(&gina, "n.pdf", &contract_pdf("No connector")).await, "payment_amount": "10", "payment_role": "Payer",
+        "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test"}], "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&gina, "SignRequest", obj(d)).await.unwrap());
+    let m = refused(t.k.run_action(&gina, "SignRequest", id, "send", json!({})).await, "invalid");
+    assert!(m.contains("collecting a payment needs the Payments app and Sign's Payments connector (sign_payments)"), "{m}");
+}
+
+/// The workspace's administrator (reads any payment).
+fn acme_admin(w: &Shop) -> Ctx {
+    w.acme.admin.clone()
 }

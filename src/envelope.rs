@@ -309,8 +309,12 @@ async fn not_converted(k: &Kernel, ctx: &Ctx, id: Uuid, why: &str) -> Result<()>
     Ok(())
 }
 
-/// Says on the outbox that a request about a record ended, for processes waiting on it.
-pub(crate) async fn ended(tx: &mut Tx, ctx: &Ctx, request: &Doc, status: &str) -> Result<()> {
+/// Says on the outbox that a request about a record ended, for processes waiting on it; one that ended without completing
+/// releases a payment collected at signing (S11-G8: decline, void and expiry all pass here).
+pub(crate) async fn ended(k: &Kernel, tx: &mut Tx, ctx: &Ctx, request: &Doc, status: &str) -> Result<()> {
+    if matches!(status, "Declined" | "Voided" | "Expired") {
+        crate::payments::release(k, ctx, tx, request, status).await?;
+    }
     let name = match status {
         "Completed" => "request_completed",
         "Declined" => "request_declined",

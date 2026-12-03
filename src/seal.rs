@@ -397,7 +397,9 @@ async fn complete(
         tx.commit().await?;
         return Ok(true);
     }
-    crate::envelope::ended(&mut tx, sys, &done, "Completed").await?;
+    // A payment collected at signing is taken now, in this transaction, once (S11-G8).
+    crate::payments::capture(k, sys, &mut tx, &done).await?;
+    crate::envelope::ended(k, &mut tx, sys, &done, "Completed").await?;
     let number = s(&done, "number").unwrap_or_default().to_string();
     notice::notify_sender(
         &mut tx,

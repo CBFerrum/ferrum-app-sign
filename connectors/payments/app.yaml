@@ -1,0 +1,16 @@
+# Sign's connector with Payments: a signature request collects a payment from the signer who pays, authorised before they
+# sign and taken when everyone has signed. Offered where both are installed.
+id: sign-payments
+name: Sign Payment at Signing
+version: 0.1.0
+publisher: cbferrum
+summary: Collect a payment from a signer, authorised before they sign and taken when everyone has signed
+categories: [productivity, finance]
+license: AGPL-3.0-only
+homepage: https://github.com/CBFerrum/ferrum-app-sign
+support: https://github.com/CBFerrum/ferrum-app-sign/issues
+runtime: native
+platform: ">=0.4.0, <0.5"
+requires: {sign: ">=0.8", payments: ">=0.3"}
+packages: [sign_payments]
+uninstall: ask

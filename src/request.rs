@@ -314,6 +314,8 @@ pub(crate) async fn send(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<Value> {
             Err(e) => errors.push(FieldError::new(field, e.to_string())),
         }
     }
+    // A payment collected at signing: the connector, an account that can hold it, the role that pays.
+    crate::payments::check_send(k, ctx, hc.tx, doc, &mut errors).await?;
     if !errors.is_empty() {
         return Err(Error::Validation(errors));
     }
@@ -539,7 +541,7 @@ async fn void(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result<Value> 
         },
     )
     .await?;
-    crate::envelope::ended(hc.tx, ctx, &voided, "Voided").await?;
+    crate::envelope::ended(k, hc.tx, ctx, &voided, "Voided").await?;
     if crate::can_email(k) {
         let out = Outbox::load(k, ctx, hc.tx).await?;
         for sg in rows(&voided, "signers").iter().filter(|r| matches!(s(r, "status"), Some("Sent" | "Viewed" | "Signed"))) {

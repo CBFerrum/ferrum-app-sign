@@ -9,6 +9,7 @@
 //! * `POST /signing/{token}/decline` — `{reason}`
 //! * `POST /signing/{token}/attachments/{field}` — the file as the body (`X-File-Name` names it), for an Attachment field
 //! * `POST /signing/{token}/provider/start` — the address of the signer's next step with their provider (S11-G6)
+//! * `POST /signing/{token}/payment` — the paying signer's payment page (S11-G8)
 //! * `GET /provider/return?state=&code=` — where the provider sends the signer back (the state is the right)
 //! * `POST /verify` — a PDF as the body: is it a document sealed here, unchanged?
 //!
@@ -86,6 +87,7 @@ impl Site for SignSite {
             }
             ("POST", ["signing", t, "provider", "start"]) => crate::provider::start(k, tenant, t, &client).await?.into_response(),
             ("GET", ["provider", "return"]) => crate::provider::back(k, tenant, &req.query, &client).await?,
+            ("POST", ["signing", t, "payment"]) => signing::pay(k, tenant, t, &client).await?.into_response(),
             ("POST", ["signing", t, "decline"]) => signing::decline(k, tenant, t, &client, &req.body).await?.into_response(),
             ("POST", ["signing", t, "code"]) => signing::send_code(k, tenant, t, &client).await?.into_response(),
             ("POST", ["signing", t, "verify"]) => signing::confirm_code(k, tenant, t, &client, &req.body).await?.into_response(),

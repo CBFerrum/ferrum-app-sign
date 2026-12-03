@@ -168,6 +168,12 @@ export function RequestView({ request: r }: { request: SignRequest }) {
             <h3 id="doc-head">{tr("Document")}</h3>
             <p className="sg-wrap">{isolate(r.document_name ?? "")}</p>
             {r.converted_from && <p className="faint sg-wrap">{tr("Made from {converted_from}", { converted_from: r.converted_from })}</p>}
+            {Number(r.payment_amount ?? 0) > 0 && (
+              <p className="sg-wrap">
+                <span className="faint">{tr("Payment")}</span> {isolate(String(r.payment_amount))} · {isolate(r.payment_role ?? "")} ·{" "}
+                {paymentWords(r)}
+              </p>
+            )}
             <div className="sg-fp">
               <span className="faint">{tr("Fingerprint (SHA-256)")}</span>
               <span className="mono" title={r.document_sha256 ?? ""}>
@@ -573,4 +579,29 @@ export function HostDialog({ request: r, signer, onClose }: { request: SignReque
       </form>
     </Dialog>
   );
+}
+
+/** Where a payment collected at signing stands, in words. */
+function paymentWords(r: SignRequest): string {
+  const payer = (r.signers ?? []).find((s) => (s.role ?? "").trim().toLowerCase() === (r.payment_role ?? "").trim().toLowerCase());
+  const name = payer?.name || r.payment_role || "";
+  switch (r.payment_status) {
+    case "Awaiting":
+      return tr("Waiting for {name} to pay", { name });
+    case "Authorized":
+      return tr("Authorised, taken when everyone has signed");
+    case "Capturing":
+      return tr("Being taken");
+    case "Captured":
+      return tr("Taken");
+    case "Capture Failed":
+      return tr("Could not be taken");
+    case "Voiding":
+    case "Voided":
+      return tr("Released");
+    case "Lapsed":
+      return tr("Lapsed: {name} must pay again", { name });
+    default:
+      return tr("Asked when the request is sent");
+  }
 }

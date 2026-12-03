@@ -279,6 +279,7 @@ pub async fn view(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Resu
         let settings = crate::settings::load(k, &sys, &mut tx).await?;
         let sender = notice::sender_of(&mut tx, tenant, &o.request).await?;
         let slug = crate::settings::slug(&mut tx, tenant).await?;
+        let payment = crate::payments::view(k, &sys, &mut tx, &o.request, &o.signer).await?;
         tx.commit().await?;
         // Sign Settings' brand, else the address's, else the workspace's default.
         let brand = k.public_brand(tenant, settings.brand, c.host_brand).await?.map(|b| b.boot(&slug));
@@ -315,7 +316,20 @@ pub async fn view(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Resu
             // The workspace's own words, or null: the page shows Sign's sentence in the signer's language.
             "consent": settings.consent_text,
             "brand": brand,
+            // A payment collected at signing: how much, where it stands, whether this signer pays (S11-G8).
+            "payment": payment,
         }))
+    })
+    .await?;
+    Ok(gate.reply())
+}
+
+/// `POST /signing/{token}/payment`: the paying signer's payment page (`{pay_url}`), started under the request's lock.
+pub async fn pay(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Result<Reply> {
+    let gate = with_link(k, tenant, token_str, c, |o, mut tx, sys| async move {
+        let answer = crate::payments::start(k, &sys, &mut tx, &o.request, &o.signer).await?;
+        tx.commit().await?;
+        Ok(answer)
     })
     .await?;
     Ok(gate.reply())
@@ -608,6 +622,8 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
             };
             return Err(Error::Forbidden(why.into()));
         }
+        // The signer who pays signs once their payment is authorised (S11-G8).
+        crate::payments::gate(&o.request, &o.signer)?;
         let plan = prepare(&o, &body, &sys.today().to_string())?;
         // Each printed value is kept beside the value it prints, the file the request's; only for the value it printed.
         let kept: Vec<(Uuid, Uuid)> =
@@ -658,6 +674,7 @@ async fn print_values(k: &Kernel, sys: &Ctx, token_str: &str, c: &Client, body: 
         && matches!(gate(&o), Ok(None))
         && !crate::provider::digital(&o.request)
         && !code_pending(&o)
+        && crate::payments::gate(&o.request, &o.signer).is_ok()
         && code_given(&o, c).await;
     let Some(plan) = ready.then(|| prepare(&o, body, &sys.today().to_string()).ok()).flatten() else { return Ok(vec![]) };
     let fields = o.my_fields();
@@ -879,7 +896,7 @@ pub async fn decline(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw:
         .await?;
         let rid = doc_id(&o.request)?;
         let done = k.update_tx(&sys, &mut tx, "SignRequest", rid, obj(json!({"status": "Declined"})), None).await?;
-        crate::envelope::ended(&mut tx, &sys, &done, "Declined").await?;
+        crate::envelope::ended(k, &mut tx, &sys, &done, "Declined").await?;
         let title = format!("{} declined {}", s(&o.signer, "name").unwrap_or("A signer"), s(&done, "number").unwrap_or_default());
         notice::notify_sender(&mut tx, tenant, &done, &title, Some(&reason)).await?;
         tx.commit().await?;

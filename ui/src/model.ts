@@ -74,6 +74,11 @@ export interface SignRequest {
   signing_mode: "Sequential" | "Parallel";
   signature_level?: "Simple" | "Advanced" | "Qualified" | null;
   signing_provider?: string | null;
+  /** Payment at signing (with Sign's Payments connector): how much, which role pays, through which account, where it stands. */
+  payment_amount?: string | number | null;
+  payment_role?: string | null;
+  spay_account?: string | null;
+  payment_status?: "Awaiting" | "Authorized" | "Capturing" | "Captured" | "Capture Failed" | "Voiding" | "Voided" | "Lapsed" | null;
   expires_on?: string | null;
   expires_at?: string | null;
   reference_entity?: string | null;

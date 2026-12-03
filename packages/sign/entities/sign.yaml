@@ -207,7 +207,7 @@
   numbering: {template: "SIGN-{YYYY}-{seq:5}"}
   search_fields: [document_name, reference_id]
   description: "A PDF sent to one or more signers, in order or in parallel. Each signer gets a secure link; when the last one signs, the values are stamped onto the PDF, an audit certificate page is appended and the sealed PDF is kept with its SHA-256."
-  agent: {money: false, decides: [verify_identity, allow_reassign, signature_level, signing_provider, identity_provider], sends: false, external: [create, update]}
+  agent: {money: false, decides: [verify_identity, allow_reassign, signature_level, signing_provider, identity_provider, payment_amount, payment_role], sends: false, external: [create, update]}
   fields:
     - {name: title, type: data, required: true, max_length: 200, in_list: true}
     - {name: status, type: select, options: [Draft, Sent, In Progress, Completed, Declined, Expired, Voided], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
@@ -237,6 +237,11 @@
     - {name: source_sha256, type: data, label: Source SHA-256, max_length: 64, no_copy: true, description: "The SHA-256 the document was generated with: it is sent only if the file is that one"}
     - {name: signature_page, type: int, read_only: true, no_copy: true, description: "The page Sign added for the signatures, when it added one"}
     - {name: expires_on, type: date, in_list: true, description: "Last day to sign, in the workspace's time zone; empty = Sign Settings' link expiry after sending"}
+    - {name: payment_amount, type: decimal, min: "0", description: "Collected from the paying signer: authorised before they sign, taken when everyone has signed (needs the Payments app)"}
+    - {name: payment_role, type: data, max_length: 60, description: "The signer role that pays"}
+    - {name: payment_status, type: select, options: [Awaiting, Authorized, Capturing, Captured, Capture Failed, Voiding, Voided, Lapsed], read_only: true, no_copy: true, in_filter: true}
+    - {name: payment_ref, type: data, max_length: 36, read_only: true, no_copy: true, description: "The payment (Payments)"}
+    - {name: payment_attempt, type: int, default: 0, read_only: true, hidden: true, no_copy: true}
     - {name: expires_at, type: datetime, read_only: true, no_copy: true, description: "The moment signing links stop working (the end of the expiry day)"}
     - {name: reference_entity, type: data, max_length: 64, in_filter: true, description: "The record this request is about, e.g. Quotation"}
     - {name: reference_id, type: data, max_length: 36, in_filter: true}
@@ -328,6 +333,7 @@
     - {label: Request, fields: [title, status, signing_mode, expires_on, message]}
     - {label: Signers' Identity and Reminders, collapsible: true, fields: [verify_identity, identity_provider, allow_reassign, reminder_every_days, max_reminders]}
     - {label: Digital Signature, collapsible: true, fields: [signature_level, signing_provider]}
+    - {label: Payment, collapsible: true, fields: [payment_amount, payment_role, payment_status, payment_ref]}
     - {label: Document, fields: [document, document_name, page_count, document_sha256]}
     - {label: Signers, fields: [signers]}
     - {label: Fields, fields: [fields]}
@@ -347,7 +353,7 @@
     - {name: request, type: link, to: SignRequest, required: true, on_delete: cascade, in_list: true, in_filter: true}
     - {name: seq, type: int, label: No., required: true, in_list: true}
     - {name: event, type: select, required: true, in_list: true, in_filter: true,
-       options: [Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned, Not Needed, Link Issued, Sealed, Seal Failed, Attachment Added, Provider Refused]}
+       options: [Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned, Not Needed, Link Issued, Sealed, Seal Failed, Attachment Added, Provider Refused, Payment Authorized, Payment Captured, Payment Failed, Payment Voided]}
     - {name: occurred_at, type: datetime, label: Time, required: true, in_list: true}
     - {name: role, type: data, max_length: 60}
     - {name: signer_name, type: data, max_length: 140}

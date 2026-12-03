@@ -32,6 +32,7 @@ pub async fn run(k: &Kernel, tenant: Uuid) -> Result<()> {
         ("sealing", reseal(k, &ctx).await),
         ("seal check", check_seals(k, &ctx).await),
         ("provider steps", crate::provider::forget_stale(k, &ctx).await),
+        ("payments", crate::payments::recheck(k, &ctx).await),
     ];
     for (step, outcome) in steps {
         match outcome {
@@ -90,7 +91,7 @@ async fn expire(k: &Kernel, ctx: &Ctx) -> Result<usize> {
                 return Ok(false);
             };
             let done = k.update_tx(ctx, &mut tx, "SignRequest", id, obj(json!({"status": "Expired"})), None).await?;
-            crate::envelope::ended(&mut tx, ctx, &done, "Expired").await?;
+            crate::envelope::ended(k, &mut tx, ctx, &done, "Expired").await?;
             event::record(k, ctx, &mut tx, &done, Entry::new("Expired", "system").details(format!("Signing links stopped working at {}", human(at)))).await?;
             let title = format!("{} expired before everyone signed", s(&done, "number").unwrap_or_default());
             notice::notify_sender(&mut tx, ctx.tenant, &done, &title, s(&done, "title")).await?;

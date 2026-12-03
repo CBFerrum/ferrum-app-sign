@@ -62,6 +62,8 @@ export interface SigningView {
   brand?: { name?: string | null; logo?: string | null } | null;
   /** Where the page sends the signer once they signed or declined: given by the app that opened the page. */
   return_url?: string | null;
+  /** A payment collected at signing: how much, in what, where it stands, and whether this signer pays. */
+  payment?: { amount: string; currency?: string | null; status?: string | null; mine: boolean } | null;
 }
 
 /** After the page's own sign or decline: back to the address the app that opened it gave, once the done state has shown

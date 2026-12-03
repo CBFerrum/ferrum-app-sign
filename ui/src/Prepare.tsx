@@ -8,6 +8,7 @@ import { type CSSProperties, useCallback, useEffect, useRef, useState } from "re
 import { Link, Navigate, useNavigate, useParams } from "react-router";
 import { ArrowDown, ArrowUp, Check, Info, Plus, Send, Trash } from "lucide-react";
 import { api, ApiError, docPath, download, errorMessage, type FieldError, todayIso, t, isolate } from "@ferrum/client";
+import { LinkInput } from "@ferrum/records";
 import { Alert, Badge, Button, confirmDialog, Field, FormSkeleton, Spinner, StatePanel, toast, useLiveEntity, useShellTitle, useUnsavedGuard, placed } from "@ferrum/kit";
 import { refresh, requestQuery, sendRequest } from "./data";
 import { type Boxes, Editor, useBoxes } from "./Editor";
@@ -284,6 +285,7 @@ function Prepare({ request, step }: { request: SignRequest; step: StepId }) {
 // ───────────────────────── who signs ─────────────────────────
 
 const rowMessage = (rows: FieldError[], table: string, i: number, field: string) => rows.find((r) => r.row?.[0] === table && r.row[1] === i && r.field === field)?.message;
+const fieldMessage = (rows: FieldError[], field: string) => rows.find((r) => !r.row && r.field === field)?.message;
 
 export function SignersStep({
   draft,
@@ -410,6 +412,52 @@ export function SignersStep({
             <Plus size={15} aria-hidden="true" /> {t("Add a signer")}
           </Button>
         </div>
+        {draft.payment && (
+          <section className="stack" aria-labelledby="pay-head">
+            <h3 id="pay-head" className="sg-h2">
+              {t("Collect a payment")}
+            </h3>
+            <p className="faint" style={{ fontSize: "var(--text-xs)" }}>
+              {t("The signer who pays authorises it before they sign; it is taken when everyone has signed, and released if the request ends otherwise.")}
+            </p>
+            <div className="form-grid" style={{ "--cols": 3 } as CSSProperties}>
+              <Field label={t("Amount")} htmlFor="p-amount" error={fieldMessage(rows, "payment_amount")}>
+                <input
+                  id="p-amount"
+                  className="input num"
+                  inputMode="decimal"
+                  value={draft.payment.amount}
+                  onChange={(e) => apply((d) => ({ ...d, payment: { ...(d.payment as NonNullable<Draft["payment"]>), amount: e.target.value } }))}
+                />
+              </Field>
+              <Field label={t("Who pays")} htmlFor="p-role" error={fieldMessage(rows, "payment_role")}>
+                <select
+                  id="p-role"
+                  className="input"
+                  value={draft.payment.role}
+                  onChange={(e) => apply((d) => ({ ...d, payment: { ...(d.payment as NonNullable<Draft["payment"]>), role: e.target.value } }))}
+                >
+                  <option value="">{t("Nobody")}</option>
+                  {draft.signers
+                    .filter((s) => s.role.trim())
+                    .map((s) => (
+                      <option key={s.key} value={s.role.trim()}>
+                        {s.role.trim()}
+                      </option>
+                    ))}
+                </select>
+              </Field>
+              <Field label={t("Payment account")} htmlFor="p-account" error={fieldMessage(rows, "spay_account")}>
+                <LinkInput
+                  to="PaymentAccount"
+                  id="p-account"
+                  value={draft.payment.account}
+                  onChange={(v) => apply((d) => ({ ...d, payment: { ...(d.payment as NonNullable<Draft["payment"]>), account: v ?? "" } }))}
+                />
+              </Field>
+            </div>
+          </section>
+        )}
       </section>
 
       <section className="stack" aria-labelledby="about-head">

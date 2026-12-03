@@ -24,10 +24,18 @@ export interface SignerDraft {
   identityNumber?: string;
 }
 
+/** A payment collected at signing (only where Sign's Payments connector is installed). */
+export interface PaymentDraft {
+  amount: string;
+  role: string;
+  account: string;
+}
+
 export interface Draft {
   title: string;
   message: string;
   signing_mode: "Sequential" | "Parallel";
+  payment?: PaymentDraft;
   /** `YYYY-MM-DD`, or empty for the workspace's default. */
   expires_on: string;
   signers: SignerDraft[];
@@ -52,6 +60,8 @@ export const draftOf = (r: SignRequest): Draft => ({
     ...(s.identity_number ? { identityNumber: s.identity_number } : {}),
   })),
   boxes: toBoxes(r.fields ?? []),
+  // The connector adds its account field to the record: only then can a payment be collected.
+  ...("spay_account" in r ? { payment: { amount: r.payment_amount == null ? "" : String(r.payment_amount), role: r.payment_role ?? "", account: r.spay_account ?? "" } } : {}),
 });
 
 /** What is saved: the whole draft, signers and boxes as the full lists the API takes. */
@@ -72,6 +82,7 @@ export const bodyOf = (d: Draft) => ({
     ...(s.accessCode ? { access_code: s.accessCode } : {}),
   })),
   fields: toRows(d.boxes),
+  ...(d.payment ? { payment_amount: d.payment.amount.trim() || null, payment_role: d.payment.role || null, spay_account: d.payment.account || null } : {}),
 });
 
 /** Whether there is anything to save. */
@@ -80,6 +91,7 @@ export const changed = (a: Draft, b: Draft) =>
   a.message.trim() !== b.message.trim() ||
   a.signing_mode !== b.signing_mode ||
   a.expires_on !== b.expires_on ||
+  JSON.stringify(a.payment ?? null) !== JSON.stringify(b.payment ?? null) ||
   JSON.stringify(a.signers.map(({ key: _k, hasCode: _h, ...s }) => s)) !== JSON.stringify(b.signers.map(({ key: _k, hasCode: _h, ...s }) => s)) ||
   !sameBoxes(a.boxes, b.boxes);
 
