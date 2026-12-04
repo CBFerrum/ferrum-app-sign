@@ -4234,8 +4234,9 @@ async fn paying() {
     let t = boot_full(settings, vec![], None, true).await;
     let acme = t.tenant("acme", &["sign", "payments", "sign_payments"], "UTC").await;
     let admin = at_screen(&t, &acme.admin).await;
-    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User", "Payments User"]).await;
     let mira = at_screen(&t, &t.user(&acme, "mira@acme.test", "Mira Chen", &["Payments Manager"]).await).await;
+    let sam = t.user(&acme, "sam@acme.test", "Sam Sign", &["Sign User"]).await;
     let usd = uid(&t.list(&acme.admin, "Currency", json!({"code": "USD"})).await[0]);
     let company =
         uid(&t.k.insert(&acme.admin, "Company", obj(json!({"company_name": "Acme Ltd", "abbr": "ACME", "default_currency": usd}))).await.expect("company"));
@@ -4256,6 +4257,15 @@ async fn paying() {
     t.jobs().await;
     assert_eq!(t.k.get(&acme.admin, "PaymentAccount", holding, false).await.unwrap()["holds_money"], json!(true), "the stand-in's account holds money");
     let w = Shop { acme, asha, mira, fake, holding, manual };
+    {
+        // review L-i: a maker who may not see the payment account cannot send money's way through it.
+        let d = json!({"title": "Not mine", "document": t.upload(&sam, "s.pdf", &contract_pdf("Not mine")).await, "payment_amount": "5.00", "payment_role": "Payer",
+            "spay_account": holding.to_string(), "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test"}],
+            "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50)]});
+        let id = uid(&t.k.insert(&sam, "SignRequest", obj(d)).await.unwrap());
+        let m = refused(t.k.run_action(&sam, "SignRequest", id, "send", json!({})).await, "invalid");
+        assert!(m.contains("you may not use this payment account"), "{m}");
+    }
     let notices = || {
         let (t, w) = (&t, &w);
         async move {

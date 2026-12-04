@@ -87,6 +87,18 @@ pub(crate) async fn check_send(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, er
         errors.push(FieldError::new("spay_account", "choose the payment account"));
         return Ok(());
     };
+    // The maker sends money's way through an account only where they may see it themselves (read as them, not as Sign).
+    if !ctx.is_system {
+        let theirs = k.call_tx(&crate::keys::handle(k)?, ctx, tx, &Invocation::new(ACCOUNT, json!({"id": account}))).await;
+        match theirs {
+            Ok(_) => {}
+            Err(e @ (Error::Retryable(_) | Error::Unavailable(_))) => return Err(e),
+            Err(_) => {
+                errors.push(FieldError::new("spay_account", "you may not use this payment account"));
+                return Ok(());
+            }
+        }
+    }
     match currency(k, ctx, tx, account).await {
         Ok((code, places, a)) => {
             if a.get("holds_money") != Some(&Value::Bool(true)) {
