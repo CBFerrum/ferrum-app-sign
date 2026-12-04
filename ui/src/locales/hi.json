@@ -503,5 +503,8 @@
   "Could not be taken": "नहीं लिया जा सका",
   "Released": "छोड़ दिया गया",
   "Lapsed: {name} must pay again": "समाप्त: {name} को फिर से भुगतान करना होगा",
-  "Asked when the request is sent": "अनुरोध भेजे जाने पर माँगा जाएगा"
+  "Asked when the request is sent": "अनुरोध भेजे जाने पर माँगा जाएगा",
+  "Ask for payment again": "फिर से भुगतान माँगें",
+  "Payment asked again": "भुगतान फिर से माँगा गया",
+  "Not collected: the hold lapsed": "वसूल नहीं हुआ: रोक समाप्त हो गई"
 }

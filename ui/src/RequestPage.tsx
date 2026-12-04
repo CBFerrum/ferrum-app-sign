@@ -77,6 +77,14 @@ export function RequestView({ request: r }: { request: SignRequest }) {
   };
   const remind = () => run("remind", async () => handBack(tr("Reminder sent"), (await act<{ reminded: LinkRow[] }>(r.id, "remind")).reminded));
   const again = (signer?: Signer) => run("resend", async () => handBack(tr("Link sent again"), (await act<{ resent: LinkRow[] }>(r.id, "resend", signer ? { signer: signer.id } : {})).resent));
+  // A payment not collected with the signing (the hold lapsed): asked of the payer once more, outside the signing.
+  const askPayment = () =>
+    run("ask_payment", async () => {
+      const a = await act<{ emailed: boolean; pay_url?: string | null }>(r.id, "ask_payment");
+      refresh(qc, r.id);
+      if (!a.emailed && a.pay_url) await copy(a.pay_url, "Payment page");
+      else toast(tr("Payment asked again"));
+    });
   const check = () => run("verify", async () => setVerify({ at: Date.now(), result: await act<Verify>(r.id, "verify") }));
   const get = (path: string | null | undefined, name: string) => run("download", () => download(path ?? "", name));
 
@@ -99,6 +107,11 @@ export function RequestView({ request: r }: { request: SignRequest }) {
         {r.status === "Completed" && r.sealed_document && (
           <Button variant="primary" loading={busy === "download"} onClick={() => void get(r.sealed_document, `${r.title} - signed.pdf`)}>
             <Download size={15} aria-hidden="true" /> {tr("Download the signed copy")}
+          </Button>
+        )}
+        {r.status === "Completed" && r.payment_status === "Not Collected" && (
+          <Button variant="secondary" loading={busy === "ask_payment"} onClick={() => void askPayment()}>
+            {tr("Ask for payment again")}
           </Button>
         )}
         <DropdownMenu>
@@ -601,6 +614,8 @@ function paymentWords(r: SignRequest): string {
       return tr("Released");
     case "Lapsed":
       return tr("Lapsed: {name} must pay again", { name });
+    case "Not Collected":
+      return tr("Not collected: the hold lapsed");
     default:
       return tr("Asked when the request is sent");
   }

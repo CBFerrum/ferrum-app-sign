@@ -166,7 +166,7 @@ impl DocHook for RequestHook {
     }
 
     async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
-        if !["send", "remind", "resend", "void", "verify", "signing_link"].contains(&name) {
+        if !["send", "remind", "resend", "void", "verify", "signing_link", "ask_payment"].contains(&name) {
             return Ok(None);
         }
         // The kernel locked the row; read it again so the signers are current (see `lock_request`).
@@ -179,6 +179,7 @@ impl DocHook for RequestHook {
             "void" => void(hc, doc, params).await?,
             "verify" => verify(hc.kernel, hc.ctx, hc.tx, doc).await?,
             "signing_link" => signing_link(hc, doc, params).await?,
+            "ask_payment" => crate::payments::ask(hc.kernel, hc.ctx, hc.tx, doc).await?,
             _ => return Ok(None),
         }))
     }

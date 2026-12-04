@@ -78,7 +78,7 @@ export interface SignRequest {
   payment_amount?: string | number | null;
   payment_role?: string | null;
   spay_account?: string | null;
-  payment_status?: "Awaiting" | "Authorized" | "Capturing" | "Captured" | "Capture Failed" | "Voiding" | "Voided" | "Lapsed" | null;
+  payment_status?: "Awaiting" | "Authorized" | "Capturing" | "Captured" | "Capture Failed" | "Voiding" | "Voided" | "Lapsed" | "Not Collected" | "Refunded" | "Disputed" | null;
   expires_on?: string | null;
   expires_at?: string | null;
   reference_entity?: string | null;

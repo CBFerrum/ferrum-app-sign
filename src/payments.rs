@@ -215,9 +215,17 @@ pub(crate) async fn start(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, sig
 /// Completion (in `seal::complete`'s transaction, the request marked Completed): an authorised payment is taken, once
 /// (`sign-capture:{request}`). Refused for good, the document stays completed and the sender is told; a retryable error is
 /// returned (the seal is tried again, and the key makes the capture once).
+///
+/// The signing completes whatever the payment (everyone has signed): a hold that lapsed before the last signature is
+/// recorded "Not Collected", never taken, and the sender is told at once (in the app and by mail) and may ask again.
 pub(crate) async fn capture(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Result<()> {
-    if s(request, "payment_status") != Some("Authorized") || !installed(ctx) {
+    if !asks(request) || !installed(ctx) {
         return Ok(());
+    }
+    match s(request, "payment_status") {
+        Some("Authorized") => {}
+        None | Some("Awaiting" | "Lapsed") => return not_collected(k, ctx, tx, request).await,
+        _ => return Ok(()),
     }
     let Some(pi) = s(request, "payment_ref").map(str::to_string) else { return Ok(()) };
     let rid = crate::doc_id(request)?;
@@ -254,6 +262,46 @@ async fn set(k: &Kernel, ctx: &Ctx, tx: &mut Tx, rid: Uuid, values: Value) -> Re
     k.set_values_tx(&sys(ctx), tx, "SignRequest", rid, crate::request::obj(values)).await
 }
 
+/// The request completed and its payment was not collected (the hold lapsed): said on the request and its trail, and the
+/// sender told at once. A payment still under way is not asked again with its key: the next attempt's key is used.
+async fn not_collected(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Result<()> {
+    let rid = crate::doc_id(request)?;
+    let n = int(request, "payment_attempt") + i64::from(s(request, "payment_status") == Some("Awaiting"));
+    set(k, ctx, tx, rid, json!({"payment_status": "Not Collected", "payment_attempt": n})).await?;
+    event::record(k, &sys(ctx), tx, request, Entry::new("Payment Failed", "system").details("Not collected: the hold lapsed")).await?;
+    let title = format!("The payment of {} was not collected: the hold lapsed. Ask for payment again from the request", s(request, "number").unwrap_or_default());
+    notice::notify_sender(tx, ctx.tenant, request, &title, None).await?;
+    Outbox::load(k, ctx, tx).await?.payment_not_collected(k, ctx, tx, request).await
+}
+
+/// The sender's "Ask for Payment Again" on a completed request whose payment was not collected: one new payment of the
+/// request's amount through its account, for the signer who pays, outside the signing (taken as soon as it is paid);
+/// once per press, keyed by the request and the attempt. Mailed to the payer, else its page is answered to the sender.
+pub(crate) async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Result<Value> {
+    if !asks(request) || !installed(ctx) {
+        return Err(Error::invalid("no payment is asked on this request"));
+    }
+    if s(request, "status") != Some("Completed") || s(request, "payment_status") != Some("Not Collected") {
+        return Err(Error::invalid("a payment is asked again only when it was not collected"));
+    }
+    let payer = payer_row(request).ok_or_else(|| Error::invalid("no signer of the request pays"))?;
+    let rid = crate::doc_id(request)?;
+    let n = int(request, "payment_attempt");
+    let account = id(request, "spay_account").ok_or_else(|| Error::invalid("the request names no payment account"))?;
+    let description: String = format!("{} {}", s(request, "number").unwrap_or_default(), s(request, "title").unwrap_or_default()).chars().take(200).collect();
+    let values = json!({
+        "account": account.to_string(), "amount": money(d(request, "payment_amount")), "capture": "Automatic", "payer_email": s(&payer, "email"),
+        "payer_name": s(&payer, "name"), "description": description, "source_entity": "SignRequest", "source_id": rid.to_string(), "purpose": "signing",
+    });
+    let made = call(k, ctx, tx, CREATE, json!({"values": values}), Some(format!("sign-pay:{rid}:{n}"))).await?;
+    let payment = made.get("id").and_then(Value::as_str).ok_or_else(|| Error::internal("Payments answered without its payment"))?.to_string();
+    let url = made.get("pay_url").and_then(Value::as_str).unwrap_or_default().to_string();
+    set(k, ctx, tx, rid, json!({"payment_status": "Awaiting", "payment_ref": payment, "payment_attempt": n + 1})).await?;
+    event::record(k, &sys(ctx), tx, request, Entry::new("Payment Asked", &ctx.email).details(format!("payment {payment}"))).await?;
+    let emailed = !url.is_empty() && Outbox::load(k, ctx, tx).await?.payment_request(k, ctx, tx, request, &payer, &url).await?;
+    Ok(json!({"payment_status": "Awaiting", "emailed": emailed, "pay_url": (!emailed).then_some(url)}))
+}
+
 async fn not_taken(tx: &mut Tx, ctx: &Ctx, request: &Doc) -> Result<()> {
     let title = format!("The payment of {} could not be taken: the document stays completed", s(request, "number").unwrap_or_default());
     notice::notify_sender(tx, ctx.tenant, request, &title, None).await
@@ -271,6 +319,21 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, topic: Option
     let payer = payer_row(request);
     let actor = payer.as_ref().and_then(|r| s(r, "email")).unwrap_or("system").to_string();
     match (s(request, "payment_status").unwrap_or_default(), reads) {
+        // Asked again after the signing completed: taken as it is paid, or not collected again.
+        ("Awaiting", "Captured") if !open => {
+            set(k, ctx, tx, rid, json!({"payment_status": "Captured"})).await?;
+            event::record(k, &sys(ctx), tx, request, Entry::new("Payment Captured", "system").details(pi)).await?;
+        }
+        ("Awaiting", "Authorized") if !open => {
+            let key = format!("sign-capture:{rid}:{}", int(request, "payment_attempt"));
+            call(k, ctx, tx, CAPTURE, json!({"id": pi}), Some(key)).await?;
+            set(k, ctx, tx, rid, json!({"payment_status": "Capturing"})).await?;
+        }
+        ("Awaiting", "Voided" | "Expired" | "Failed") if !open => {
+            set(k, ctx, tx, rid, json!({"payment_status": "Not Collected"})).await?;
+            let title = format!("The payment asked again for {number} was not made");
+            notice::notify_sender(tx, ctx.tenant, request, &title, None).await?;
+        }
         ("Awaiting", "Authorized") => {
             set(k, ctx, tx, rid, json!({"payment_status": "Authorized"})).await?;
             let entry = Entry::new("Payment Authorized", &actor).details(format!("{} through payment {pi}", d(request, "payment_amount").normalize()));
@@ -290,6 +353,11 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, topic: Option
         ("Authorized", "Voided" | "Expired") if open => {
             lapse(k, ctx, tx, request, rid).await?;
             event::record(k, &sys(ctx), tx, request, Entry::new("Payment Voided", "system").details("the authorisation lapsed")).await?;
+            // The payer already signed: they cannot pay again on the page; the sender hears it now.
+            if payer.as_ref().is_some_and(|r| s(r, "status") == Some("Signed")) {
+                let title = format!("The payment hold of {number} lapsed after the payer signed: it will not be collected with the signing");
+                notice::notify_sender(tx, ctx.tenant, request, &title, None).await?;
+            }
         }
         ("Capturing", "Captured") => {
             set(k, ctx, tx, rid, json!({"payment_status": "Captured"})).await?;

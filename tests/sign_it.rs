@@ -4485,6 +4485,43 @@ async fn paying() {
     t.dispatch().await;
     assert_eq!(t.payment_of(&w, r5).await.0, json!("Awaiting"), "another payment's event moves nothing");
 
+    // a_hold_that_lapses_after_the_payer_signed_is_not_collected_and_asked_again (review M1, the lead's decision): the
+    // signing completes, the payment reads Not Collected (never Taken), the sender is told at once, and Ask for Payment
+    // Again makes one new payment, once per press.
+    let (r6, pat6, oli6) = t.paid_request(&w, "Lapsed hold", "120.00", w.holding).await.expect("sent");
+    t.pay(&w, &pat6).await.expect("a payment page");
+    let pi6 = t.payment_of(&w, r6).await.1.unwrap();
+    t.authorise(&w, pi6, 1).await;
+    t.sign(&w.acme, &pat6, None, body.clone()).await.expect("the payer signs");
+    w.fake.set(&chosen(pi6, 1), "cancelled");
+    t.k.run_action(&w.mira, "PaymentIntent", pi6, "sync", Value::Null).await.expect("sync");
+    t.jobs().await;
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r6).await.0, json!("Lapsed"), "the stand-in reports the hold lapsed");
+    assert!(notices().await.contains("lapsed after the payer signed"), "{}", notices().await);
+    let (_, done) = t.sign(&w.acme, &oli6, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.expect("the last signer signs");
+    assert_eq!(done["request_status"], json!("Completed"), "every party signed");
+    let r = t.get(&w.asha, "SignRequest", r6).await;
+    assert!(r["payment_status"] == json!("Not Collected") && r["sealed_document"].is_string(), "{r:?}");
+    assert_eq!(w.fake.calls(&format!("POST /payments/{}/capture", chosen(pi6, 1))), 0, "nothing is taken");
+    assert!(event_details(&t, &w.acme, r6, "Payment Failed").await.contains("Not collected: the hold lapsed"));
+    assert!(notices().await.contains("was not collected: the hold lapsed"), "{}", notices().await);
+    let asked = t.action(&w.asha, r6, "ask_payment", json!({})).await;
+    assert_eq!((asked["payment_status"].clone(), asked["emailed"].clone()), (json!("Awaiting"), json!(false)), "{asked}");
+    assert!(asked["pay_url"].is_string(), "no mail here: the page is answered to the sender: {asked}");
+    let pi6b = t.payment_of(&w, r6).await.1.unwrap();
+    assert_ne!(pi6b, pi6);
+    let again = t.k.run_action(&w.asha, "SignRequest", r6, "ask_payment", json!({})).await;
+    assert!(again.is_err(), "a second press while it is asked makes nothing: {again:?}");
+    assert_eq!(payments_of(r6).await, 2, "one new payment for the press");
+    let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi6b, false).await.unwrap();
+    assert_eq!((p["account"].clone(), p["capture"].clone()), (json!(w.holding.to_string()), json!("Automatic")), "{p:?}");
+    assert!(p["amount"].as_str().is_some_and(|a| a.starts_with("120")), "{p:?}");
+    t.authorise(&w, pi6b, 1).await;
+    t.jobs().await;
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r6).await.0, json!("Captured"), "taken once paid");
+
     // a_digital_payer_signs_only_after_paying (review H1): the provider path holds the same rule as the page's.
     {
         let (seen, authority, _) = providers(&t, &w.acme).await;

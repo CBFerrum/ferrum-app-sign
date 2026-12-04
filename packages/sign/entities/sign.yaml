@@ -239,7 +239,7 @@
     - {name: expires_on, type: date, in_list: true, description: "Last day to sign, in the workspace's time zone; empty = Sign Settings' link expiry after sending"}
     - {name: payment_amount, type: decimal, min: "0", description: "Collected from the paying signer: authorised before they sign, taken when everyone has signed (needs the Payments app)"}
     - {name: payment_role, type: data, max_length: 60, description: "The signer role that pays"}
-    - {name: payment_status, type: select, options: [Awaiting, Authorized, Capturing, Captured, Capture Failed, Voiding, Voided, Lapsed], read_only: true, no_copy: true, in_filter: true}
+    - {name: payment_status, type: select, options: [Awaiting, Authorized, Capturing, Captured, Capture Failed, Voiding, Voided, Lapsed, Not Collected], read_only: true, no_copy: true, in_filter: true}
     - {name: payment_ref, type: data, max_length: 36, read_only: true, no_copy: true, description: "The payment (Payments)"}
     - {name: payment_attempt, type: int, default: 0, read_only: true, hidden: true, no_copy: true}
     - {name: expires_at, type: datetime, read_only: true, no_copy: true, description: "The moment signing links stop working (the end of the expiry day)"}
@@ -319,6 +319,16 @@
         returns: {type: object, properties: {url: {type: string}, expires_at: {type: string}}}
         completion: "The URL opens that signer's signing page until expires_at or until they act; Link Issued is in the trail. In Person: only a person at the screen hosts, and is named on the signer and the certificate"
         agent: {money: false, destructive: false, decides: true}
+    - name: ask_payment
+      label: Ask for Payment Again
+      permission: write
+      condition: "doc.status == 'Completed' && doc.payment_status == 'Not Collected'"
+      confirm: "The signer who pays is asked for the payment once more, outside the signing. Continue?"
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {payment_status: {type: string}, emailed: {type: boolean}, pay_url: {type: string}}}
+        completion: "One new payment of the request's amount through its account is asked of the signer who pays (mailed to them, else answered here); it is taken when they pay"
+        agent: {money: true, destructive: false, decides: false}
     - name: verify
       label: Verify Integrity
       permission: read
@@ -353,7 +363,7 @@
     - {name: request, type: link, to: SignRequest, required: true, on_delete: cascade, in_list: true, in_filter: true}
     - {name: seq, type: int, label: No., required: true, in_list: true}
     - {name: event, type: select, required: true, in_list: true, in_filter: true,
-       options: [Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned, Not Needed, Link Issued, Sealed, Seal Failed, Attachment Added, Provider Refused, Payment Authorized, Payment Captured, Payment Failed, Payment Voided]}
+       options: [Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned, Not Needed, Link Issued, Sealed, Seal Failed, Attachment Added, Provider Refused, Payment Authorized, Payment Captured, Payment Failed, Payment Voided, Payment Asked]}
     - {name: occurred_at, type: datetime, label: Time, required: true, in_list: true}
     - {name: role, type: data, max_length: 60}
     - {name: signer_name, type: data, max_length: 140}
