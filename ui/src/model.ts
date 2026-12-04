@@ -26,6 +26,8 @@ export interface Signer {
   /** How they get to their page: a mailed link, a page another app opens, or hosted here in person. */
   delivery?: Delivery | null;
   hosted_by?: string | null;
+  /** Advanced and Qualified: the serial number the signer's certificate carries, for a certificate that names no address. */
+  identity_number?: string | null;
 }
 
 export type Delivery = "Email" | "Link" | "In Person";
@@ -64,10 +66,19 @@ export interface SignRequest {
   page_count?: number | null;
   page_sizes?: [number, number][] | null;
   /** Documents 2 onwards of the request (the first is the fields above). */
-  more_documents?: { id?: string; document?: string | null; document_name?: string | null; page_count?: number | null; page_sizes?: [number, number][] | null }[] | null;
+  more_documents?: { id?: string; document?: string | null; document_name?: string | null; page_count?: number | null; page_sizes?: [number, number][] | null; converted_from?: string | null }[] | null;
+  /** An Office file among its documents waits to be made a PDF (upkeep, within a minute). */
+  converting?: boolean | null;
+  /** The Office file the document was made from, and its SHA-256. */
+  converted_from?: string | null;
   signing_mode: "Sequential" | "Parallel";
   signature_level?: "Simple" | "Advanced" | "Qualified" | null;
   signing_provider?: string | null;
+  /** Payment at signing (with Sign's Payments connector): how much, which role pays, through which account, where it stands. */
+  payment_amount?: string | number | null;
+  payment_role?: string | null;
+  spay_account?: string | null;
+  payment_status?: "Awaiting" | "Authorized" | "Capturing" | "Captured" | "Capture Failed" | "Voiding" | "Voided" | "Lapsed" | "Not Collected" | "Refunded" | "Disputed" | null;
   expires_on?: string | null;
   expires_at?: string | null;
   reference_entity?: string | null;

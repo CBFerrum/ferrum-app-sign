@@ -22,6 +22,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// A programmable payment provider (Payments' own stand-in, tests/common of ferrum-app-payments), for payment at signing.
+#[path = "common/fakepay.rs"]
+mod fakepay;
+
 const PASSWORD: &str = "Correct-Horse-9";
 
 fn obj(v: Value) -> Doc {
@@ -91,6 +95,43 @@ fn contract_pdf(label: &str) -> Vec<u8> {
     tree.set("Type", Object::Name(b"Pages".to_vec()));
     tree.set("Count", 2i64);
     tree.set("Kids", kids);
+    doc.objects.insert(pages_id, Object::Dictionary(tree));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", pages_id);
+    let catalog = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// A one-page PDF of `w` × `h` points with one line of text in a standard font: what the PDF service stand-in prints a
+/// value as.
+fn page_pdf(w: i64, h: i64) -> Vec<u8> {
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let mut font = Dictionary::new();
+    font.set("Type", Object::Name(b"Font".to_vec()));
+    font.set("Subtype", Object::Name(b"Type1".to_vec()));
+    font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+    let mut fonts = Dictionary::new();
+    fonts.set("F1", doc.add_object(font));
+    let mut res = Dictionary::new();
+    res.set("Font", fonts);
+    let content = doc.add_object(Stream::new(Dictionary::new(), b"BT /F1 10 Tf 2 5 Td (printed) Tj ET".to_vec()));
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", pages_id);
+    page.set("Contents", content);
+    page.set("Resources", res);
+    page.set("MediaBox", vec![Object::Integer(0), Object::Integer(0), Object::Integer(w), Object::Integer(h)]);
+    let kid = doc.add_object(page);
+    let mut tree = Dictionary::new();
+    tree.set("Type", Object::Name(b"Pages".to_vec()));
+    tree.set("Count", 1i64);
+    tree.set("Kids", vec![Object::Reference(kid)]);
     doc.objects.insert(pages_id, Object::Dictionary(tree));
     let mut catalog = Dictionary::new();
     catalog.set("Type", Object::Name(b"Catalog".to_vec()));
@@ -197,6 +238,70 @@ async fn fake_pdf_renderer() -> String {
         }
     });
     format!("http://{addr}")
+}
+
+/// What the PDF service stand-in of [`pdf_service`] saw: each request's path and body (as text), how many sessions of the
+/// suite's database were idle inside a transaction when it was called; `then`, SQL it runs (on its own connection) before
+/// it answers; `answer`, the PDF it answers (a two-page one when unset).
+#[derive(Default)]
+struct Converted {
+    paths: Vec<String>,
+    bodies: Vec<String>,
+    idle_in_transaction: Vec<i64>,
+    then: Option<String>,
+    answer: Option<Vec<u8>>,
+}
+
+/// A PDF service standing in for Gotenberg that records what it is asked (see [`Converted`]).
+async fn pdf_service(pool: sqlx::PgPool) -> (String, Arc<Mutex<Converted>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let seen = Arc::new(Mutex::new(Converted::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let (head, body) = loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break (String::new(), Vec::new());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let len: usize = head
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break (head, buf[end + 4..end + 4 + len].to_vec());
+                }
+            };
+            let idle: i64 = sqlx::query_scalar("select count(*) from pg_stat_activity where datname = current_database() and state = 'idle in transaction'")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(-1);
+            let (then, answer) = {
+                let mut s = log.lock().unwrap();
+                s.paths.push(head.lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_string());
+                s.bodies.push(String::from_utf8_lossy(&body).to_string());
+                s.idle_in_transaction.push(idle);
+                (s.then.take(), s.answer.clone())
+            };
+            if let Some(sql) = then {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await.expect("the stand-in's change");
+            }
+            let body = answer.unwrap_or_else(|| contract_pdf("Converted"));
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+        }
+    });
+    (format!("http://{addr}"), seen)
 }
 
 // ───────────────────────────── harness ─────────────────────────────
@@ -479,11 +584,11 @@ async fn scenario() {
     sqlx::raw_sql("drop schema if exists vault cascade; drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
     ferrum_kernel::vault::open(&db, opener(&url), false).await.expect("the vault");
     let mut packages = ferrum_domain::packages().expect("platform packages");
-    packages.extend(ferrum_app_sign::packages().expect("app packages"));
+    packages.extend(sign_packages(false));
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
-    let sign_packages: Vec<String> = ferrum_app_sign::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+    let sign_packages: Vec<String> = sign_packages(false).iter().map(|p| p.name().to_string()).collect();
     let mut sign = None;
     hooks.app("sign", &sign_packages, |h| {
         ferrum_app_sign::register(h);
@@ -1106,7 +1211,7 @@ async fn scenario() {
     let board = json!({"title": "Board consent", "document": t.upload(&asha, "board.pdf", &pdf).await, "allow_reassign": true,
         "signers": [
             {"role": "Director A", "name": "Dee", "email": "dee@board.test", "signing_order": 1, "signing_group": "Directors"},
-            {"role": "Director B", "name": "Dan", "email": "dan@board.test", "signing_order": 1, "signing_group": "Directors"},
+            {"role": "Director B", "name": "Dan", "email": "dan@board.test", "signing_order": 1, "signing_group": "Directors", "identity_number": "PNOEE-38001085718"},
             {"role": "Secretary", "name": "Sec", "email": "sec@board.test", "signing_order": 2},
             {"role": "Auditor", "name": "Aud", "email": "aud@board.test", "action": "Receive a Copy"}],
         "fields": [field("Director A", "Signature", "DA", 1, 72, 100, 200, 50), field("Director B", "Signature", "DB", 1, 320, 100, 200, 50),
@@ -1124,6 +1229,7 @@ async fn scenario() {
     let b = signer_row(&t.get(&asha, "SignRequest", board_id).await, "Director B");
     assert_eq!(b["email"], json!("dora@board.test"));
     assert!(b["reassigned_from"].as_str().unwrap().contains("Dan <dan@board.test>: Dan is away"));
+    assert!(b["identity_number"].is_null(), "the person before's identity number goes with them (review L-g): {b:?}");
     t.sign(&acme, &dee, None, json!({"consent": true, "signature": {"text": "Dee"}})).await.unwrap();
     let after = t.get(&asha, "SignRequest", board_id).await;
     assert_eq!((signer_row(&after, "Director B")["status"].clone(), signer_row(&after, "Secretary")["status"].clone()), (json!("Not Needed"), json!("Sent")));
@@ -1304,19 +1410,41 @@ async fn boot_with(settings: KernelSettings, extra: Vec<ferrum_meta::Package>) -
     boot_mailed(settings, extra, None).await
 }
 
+/// Sign's packages: its Payments connector (which depends on Payments) only with `payments`.
+fn sign_packages(payments: bool) -> Vec<ferrum_meta::Package> {
+    ferrum_app_sign::packages().expect("app packages").into_iter().filter(|p| payments || p.name() != "sign_payments").collect()
+}
+
 /// [`boot_with`] on a server that has a mailer.
 async fn boot_mailed(settings: KernelSettings, extra: Vec<ferrum_meta::Package>, mail: Option<Arc<TestMailer>>) -> T {
+    boot_full(settings, extra, mail, false).await
+}
+
+/// [`boot_mailed`]; with `payments`, also ERP and Payments (registered as the server does) and Sign's Payments connector.
+async fn boot_full(settings: KernelSettings, extra: Vec<ferrum_meta::Package>, mail: Option<Arc<TestMailer>>, payments: bool) -> T {
     let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
     let db = Db::connect(DbConfig { url: url.clone(), max_connections: 16, ..Default::default() }).await.expect("connect");
     sqlx::raw_sql("drop schema if exists vault cascade; drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
     ferrum_kernel::vault::open(&db, opener(&url), false).await.expect("the vault");
     let mut packages = ferrum_domain::packages().expect("platform packages");
-    packages.extend(ferrum_app_sign::packages().expect("app packages"));
+    if payments {
+        packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
+        packages.extend(ferrum_app_payments::packages().expect("Payments' packages"));
+    }
+    packages.extend(sign_packages(payments));
     let names: Vec<String> = extra.iter().map(|p| p.name().to_string()).collect();
     packages.extend(extra);
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
-    let sign_packages: Vec<String> = ferrum_app_sign::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+    if payments {
+        let erp_packages: Vec<String> = ferrum_app_erp::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.app("erp", &[], ferrum_app_erp::register);
+        hooks.own("erp", &erp_packages);
+        let payments_packages: Vec<String> = ferrum_app_payments::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.app("payments", &[], ferrum_app_payments::register);
+        hooks.own("payments", &payments_packages);
+    }
+    let sign_packages: Vec<String> = sign_packages(payments).iter().map(|p| p.name().to_string()).collect();
     let mut sign = None;
     hooks.app("sign", &sign_packages, |h| {
         ferrum_app_sign::register(h);
@@ -1336,6 +1464,9 @@ async fn boot_mailed(settings: KernelSettings, extra: Vec<ferrum_meta::Package>,
     ferrum_domain::reports::set_sources(reports).expect("Sign's reports");
     let mailer = mail.clone().map(|m| m as Arc<dyn ferrum_kernel::Mailer>);
     let k = Kernel::boot(db, Catalog::from_packages(packages).expect("catalog"), hooks, settings, mailer).await.expect("boot");
+    if payments {
+        ferrum_domain::maintenance(&k).await.expect("partitions");
+    }
     let store = Arc::new(MemStore::default());
     k.set_file_store(store.clone());
     T { k, store, sign: sign.expect("Sign's handle"), apps }
@@ -1729,6 +1860,50 @@ async fn link_delivery() {
 }
 
 /// A session computed from the documented format, independently of Sign's code.
+#[test]
+fn a_signing_link_carries_a_return_address_of_this_workspace() {
+    run(return_address());
+}
+
+/// sign-return-url: the app that opens a signer's page may name where the page sends them when they are done: only an https
+/// address of this workspace's own. The page answers it; a link issued without one clears it.
+async fn return_address() {
+    use ferrum_kernel::capability::Invocation;
+    let t = boot(KernelSettings { public_url: Some("https://erp.acme.test".into()), ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let draft = json!({"title": "Back", "document": t.upload(&asha, "b.pdf", &contract_pdf("Back")).await,
+        "signers": [{"role": "Guest", "name": "Gil", "email": "gil@guest.test", "delivery": "Link"}],
+        "fields": [field("Guest", "Signature", "G", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(draft)).await.unwrap());
+    t.action(&asha, id, "send", json!({})).await;
+    let ask = |back: Option<&str>, key: &str| {
+        let mut params = json!({"signer": "Guest", "minutes": 10});
+        if let Some(b) = back {
+            params["return_url"] = json!(b);
+        }
+        Invocation::new("sign.sign_request.signing_link", json!({"id": id, "params": params})).key(key)
+    };
+    let page = |url: String| {
+        let (t, acme) = (&t, &acme);
+        async move {
+            let (path, session) = url.split_once("?e=").unwrap();
+            let token = path.rsplit('/').next().unwrap().to_string();
+            let r = t.site_with(acme, "GET", &format!("/signing/{token}"), &[("x-sign-session", session)], vec![]).await.expect("the page opens");
+            serde_json::from_slice::<Value>(&r.body).unwrap()
+        }
+    };
+    let back = "https://erp.acme.test/forms/f/x?signed=1";
+    let given = t.k.invoke(&asha, ask(Some(back), "back:1")).await.expect("a link with a return address").result;
+    assert_eq!(page(given["url"].as_str().unwrap().to_string()).await["return_url"], json!(back));
+    for (bad, key) in [("https://evil.test/x", "back:2"), ("http://erp.acme.test/x", "back:3")] {
+        let m = refused(t.k.invoke(&asha, ask(Some(bad), key)).await, "invalid");
+        assert!(m.contains("the signer is sent back only to an https address of this workspace"), "{bad}: {m}");
+    }
+    let plain = t.k.invoke(&asha, ask(None, "back:4")).await.expect("a link without one").result;
+    assert_eq!(page(plain["url"].as_str().unwrap().to_string()).await["return_url"], Value::Null, "a link issued without it clears it");
+}
+
 fn session_for(key: &[u8], tenant: Uuid, signer: Uuid, email: &str, expires: i64) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
     for part in [b"ferrum-sign/session/v1".as_slice(), tenant.as_bytes(), signer.as_bytes(), email.as_bytes(), &expires.to_be_bytes()] {
@@ -3039,6 +3214,156 @@ async fn forged_signature() {
 }
 
 #[test]
+fn a_digital_signature_survives_an_unreachable_authority() {
+    run(digital_unstamped());
+}
+
+/// sign-L2: the time-stamping authority answers 503 when a digital signer comes back: the signature is embedded without a
+/// token, the signer is Signed after ONE signHash at the service, and the trail says it went without a stamp.
+async fn digital_unstamped() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
+    let (seen, authority, _) = providers(&t, &acme).await;
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_down", &stand_in_down().await)).await.expect("the authority out of service");
+    let d = json!({"title": "Unstamped", "document": t.upload(&asha, "u.pdf", &contract_pdf("Unstamped")).await, "signature_level": "Qualified",
+        "signing_provider": "qtsp", "signers": [{"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
+        "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa_down"})), None).await.unwrap();
+    acting_for(&seen, &authority, "Ana Alves", "ana@client.test");
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
+    let back = provider_round(&t, &acme, &ana).await;
+    assert!(back.ends_with("provider=done"), "signed although the authority is down: {back}");
+    assert_eq!(signer_row(&t.get(&asha, "SignRequest", id).await, "Ana")["status"], json!("Signed"));
+    assert_eq!(seen.lock().unwrap().signed, 1, "one signature at the trust service");
+    let details = event_details(&t, &acme, id, "Signed").await;
+    assert!(details.contains("Signed without a time stamp: the authority was unreachable"), "{details}");
+}
+
+#[test]
+fn preparing_a_signature_is_limited_per_signer() {
+    run(prepare_limited());
+}
+
+/// sign-L6: each phase-2 start builds and stores a revision; five in a quarter hour per signer, the sixth is refused, and
+/// a quarter hour later it is allowed again.
+async fn prepare_limited() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (seen, authority, _) = providers(&t, &acme).await;
+    let d = json!({"title": "Limited", "document": t.upload(&asha, "l.pdf", &contract_pdf("Limited")).await, "signature_level": "Qualified",
+        "signing_provider": "qtsp", "signers": [{"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
+        "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    acting_for(&seen, &authority, "Ana Alves", "ana@client.test");
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
+    let start = || {
+        let (t, acme, path) = (&t, &acme, format!("/signing/{ana}/provider/start"));
+        async move { t.json(acme, "POST", &path, None, Some(json!({}))).await }
+    };
+    for n in 1..=5 {
+        let (_, step) = start().await.unwrap_or_else(|e| panic!("start {n}: {e:?}"));
+        assert!(step["redirect"].is_string() && step["phase"] == json!(2), "start {n}: {step}");
+    }
+    let m = refused(start().await, "too many");
+    assert!(m.contains("too many attempts to sign: try again in a few minutes"), "{m}");
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    t.sql(&acme, &format!("update {signers} set pending_window = pending_window - interval '16 minutes' where tenant_id = $1 and parent_id = $2"), id)
+        .await
+        .unwrap();
+    let (_, step) = start().await.expect("a quarter hour later");
+    assert!(step["redirect"].is_string(), "{step}");
+}
+
+/// sign-matcher: a Qualified request for Ana whose identity number on the request is `number` (none when `None`), sent;
+/// the stand-in service acts for a certificate with no e-mail address whose subject carries PNOEE-38001085718. Answers the
+/// request, Ana's link and the signers' table.
+async fn numbered(t: &T, acme: &Tenant, asha: &Ctx, number: Option<&str>) -> (Uuid, String, String) {
+    use p256::pkcs8::DecodePrivateKey;
+    use x509_cert::der::{DecodePem, Encode};
+    let (seen, authority, _) = providers(t, acme).await;
+    let mut ana = json!({"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1});
+    if let Some(n) = number {
+        ana["identity_number"] = json!(n);
+    }
+    let d = json!({"title": "Numbered", "document": t.upload(asha, "n.pdf", &contract_pdf("Numbered")).await, "signature_level": "Qualified",
+        "signing_provider": "qtsp", "signers": [ana], "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(asha, id, "send", json!({})).await;
+    let (key, cert) = ferrum_app_sign::made_numbered_signer(&authority, "Ana Alves", "PNOEE-38001085718");
+    act(
+        &seen,
+        &Person {
+            key: p256::ecdsa::SigningKey::from_pkcs8_pem(&key).unwrap(),
+            cert: x509_cert::Certificate::from_pem(cert.as_bytes()).unwrap().to_der().unwrap(),
+            email: String::new(),
+        },
+    );
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    (id, token_of(sent["signers"][0]["url"].as_str().unwrap()), signers)
+}
+
+#[test]
+fn a_certificate_without_an_address_matches_by_identity_number() {
+    run(matched_by_number());
+}
+
+/// sign-matcher: the certificate names no e-mail address; its subject's serial number is the identity number the sender
+/// gave (written in another case, with a space): Ana is confirmed, and the trail says how.
+async fn matched_by_number() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (id, ana, _) = numbered(&t, &acme, &asha, Some("pnoee-38001085718 ")).await;
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
+    let details = event_details(&t, &acme, id, "Identity Verified").await;
+    assert!(details.ends_with("matched by identity number"), "{details}");
+}
+
+#[test]
+fn another_identity_number_is_refused_and_counted() {
+    run(another_number());
+}
+
+/// sign-matcher: the certificate carries another identity number than the one the sender gave: refused, on the trail with
+/// the number the certificate carries, and counted as a failed attempt.
+async fn another_number() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (id, ana, signers) = numbered(&t, &acme, &asha, Some("PNOEE-49002124277")).await;
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=refused"), "another person's number");
+    let why = event_details(&t, &acme, id, "Provider Refused").await;
+    assert!(why.contains("confirmed the identity number PNOEE-38001085718, not the person this link was sent to"), "{why}");
+    let failed: i64 = t.scalar(&acme, &format!("select coalesce(failed_attempts, 0)::bigint from {signers} where tenant_id = $1 and parent_id = $2"), id).await;
+    assert_eq!(failed, 1, "counted towards the lockout");
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 0);
+}
+
+#[test]
+fn no_number_on_the_signer_never_matches_by_number() {
+    run(no_number());
+}
+
+/// sign-matcher: without an identity number on the signer, a certificate with a number and no address matches nobody.
+async fn no_number() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let (id, ana, _) = numbered(&t, &acme, &asha, None).await;
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=refused"), "no number given, none matches");
+    assert_eq!(t.count(&acme, id, "Identity Verified").await, 0);
+}
+
+#[test]
 fn two_digital_signers_of_one_order_both_end_up_in_the_document() {
     run(same_order());
 }
@@ -3186,9 +3511,12 @@ fn a_typed_devanagari_signature_is_stamped_as_an_image_and_kept_as_text() {
 /// SGN-14, as decided after the batch's review (M3): a typed signature the PDF's fonts cannot show arrives with the
 /// browser's drawing of it: the drawing is stamped, the text is kept (signer, trail), and the trail says the browser drew
 /// it. A field's value never takes a drawing: it is stamped as typed, and a body that sends one is refused. A drawing of a
-/// mark the fonts show is ignored.
+/// mark the fonts show is ignored. (sign-font: a value the fonts cannot show is printed by the server's PDF service.)
 async fn any_script() {
-    let t = boot(KernelSettings::default()).await;
+    let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+    let (base, seen) = pdf_service(sqlx::PgPool::connect(&url).await.expect("the stand-in's connection")).await;
+    seen.lock().unwrap().answer = Some(page_pdf(200, 20));
+    let t = boot(KernelSettings { pdf_url: Some(base), ..Default::default() }).await;
     let acme = t.tenant("acme", &["sign"], "UTC").await;
     let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
     let pdf = contract_pdf("Scripts");
@@ -3341,44 +3669,1021 @@ fn a_tsa_answer_is_kept_in_the_signature() {
     run(time_stamped());
 }
 
-/// S11-G5: with a time-stamping authority, the seal carries its stamp (the verify names its time); with the authority out
-/// of reach, sealing fails and is retried, and a day after the last signature the seal is made without a stamp.
+/// S11-G5: with a time-stamping authority, the seal carries its stamp (the verify names its time). What happens when the
+/// authority cannot be reached is in the sign-L1 tests below.
 async fn time_stamped() {
     let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
     let acme = t.tenant("acme", &["sign"], "UTC").await;
     let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
     let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
     let base = stand_in_tsa().await;
-    let tsa: ferrum_kernel::connections::ConnectionInput = serde_json::from_value(json!({"name": "tsa", "label": "TSA", "enabled": true, "description": {
-        "base": base, "apps": ["sign"], "operations": {"stamp": {"method": "POST", "path": "/",
-            "body": {"file": "{{ inputs.request_file }}", "content_type": "application/timestamp-query", "max_bytes": 4096},
-            "result": {"token_file": {"file": {"max_bytes": 65536}}}, "inputs": ["request_file"], "changes": false}}}}))
-    .unwrap();
-    t.k.save_connection_def(&acme.admin, None, &tsa).await.expect("the authority");
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa", &base)).await.expect("the authority");
     let pdf = contract_pdf("Stamped");
     let body = json!({"consent": true, "signature": {"text": "Cleo Client"}});
     // Sending makes the settings row; then the authority is chosen.
     let (first, token) = t.one_signer_request(&asha, "Stamped", &pdf).await;
     let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
     t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa"})), None).await.unwrap();
-    t.sign(&acme, &token, None, body.clone()).await.unwrap();
+    t.sign(&acme, &token, None, body).await.unwrap();
     let verdict = t.action(&asha, first, "verify", json!({})).await;
     assert_eq!((verdict["valid"].clone(), verdict["seal"]["timestamp"].clone()), (json!(true), json!(STAMPED_AT)), "{verdict}");
+}
 
-    // Out of reach: no seal, retried; a day after the last signature, sealed without a stamp.
-    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "nowhere"})), None).await.unwrap();
-    let (late, token) = t.one_signer_request(&asha, "Late", &pdf).await;
-    t.sign(&acme, &token, None, body).await.unwrap();
-    let r = t.get(&asha, "SignRequest", late).await;
-    assert_eq!(r["status"], json!("In Progress"), "not sealed while the authority is out of reach");
+/// A connection to an RFC 3161 authority at `base`, as a copy of the Sign Timestamp template would be.
+fn tsa_connection(name: &str, base: &str) -> ferrum_kernel::connections::ConnectionInput {
+    serde_json::from_value(json!({"name": name, "label": name, "enabled": true, "description": {
+        "base": base, "apps": ["sign"], "operations": {"stamp": {"method": "POST", "path": "/",
+            "body": {"file": "{{ inputs.request_file }}", "content_type": "application/timestamp-query", "max_bytes": 4096},
+            "result": {"token_file": {"file": {"max_bytes": 65536}}}, "inputs": ["request_file"], "changes": false}}}}))
+    .unwrap()
+}
+
+/// An authority out of service: every request is answered 503.
+async fn stand_in_down() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut chunk = [0u8; 8192];
+            let _ = sock.read(&mut chunk).await;
+            let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Every text run on the pages of a request's sealed PDF, decoded and joined by spaces (the certificate wraps its lines
+/// between words, so a sentence reads whole).
+async fn sealed_text(t: &T, ctx: &Ctx, request: Uuid) -> String {
+    let doc = t.get(ctx, "SignRequest", request).await;
+    let file: Uuid = doc["sealed_document"].as_str().expect("a sealed PDF")[7..].parse().unwrap();
+    let (_, _, bytes) = t.k.read_file(ctx, file).await.unwrap();
+    let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+    let mut out = Vec::new();
+    for (_, page) in pdf.get_pages() {
+        let content = String::from_utf8_lossy(&pdf.get_page_content(page)).to_string();
+        for part in content.split('<').skip(1) {
+            if let Some((hex, rest)) = part.split_once('>')
+                && rest.trim_start().starts_with("Tj")
+                && let Ok(b) = hex::decode(hex)
+            {
+                out.push(String::from_utf8_lossy(&b).to_string());
+            }
+        }
+    }
+    out.join(" ")
+}
+
+/// sign-L1's setting: the workspace's seal asks `tsa_down` (503 to everything), `tsa` (answering) is beside it; one request
+/// is signed and its seal waits, the signature and the request's last change moved `hours` back.
+async fn waiting_seal(hours: i64) -> (T, Tenant, Ctx, Ctx, Uuid, Uuid) {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
+    let (up, down) = (stand_in_tsa().await, stand_in_down().await);
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa", &up)).await.expect("the authority");
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_down", &down)).await.expect("the authority out of service");
+    let (id, token) = t.one_signer_request(&asha, "Late", &contract_pdf("Late")).await;
+    let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa_down"})), None).await.unwrap();
+    t.sign(&acme, &token, None, json!({"consent": true, "signature": {"text": "Cleo Client"}})).await.unwrap();
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null(), "not sealed while the authority answers 503: {r:?}");
     let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
-    t.sql(&acme, &format!("update {signers} set signed_at = now() - interval '25 hours' where tenant_id = $1 and parent_id = $2"), late).await.unwrap();
-    t.sql(&acme, "update e_sign_request set updated_at = now() - interval '25 hours' where tenant_id = $1 and id = $2", late).await.unwrap();
+    t.sql(&acme, &format!("update {signers} set signed_at = now() - make_interval(hours => {hours}) where tenant_id = $1 and parent_id = $2"), id)
+        .await
+        .unwrap();
+    t.sql(&acme, &format!("update e_sign_request set updated_at = now() - make_interval(hours => {hours}) where tenant_id = $1 and id = $2"), id)
+        .await
+        .unwrap();
+    (t, acme, asha, mira, settings, id)
+}
+
+#[test]
+fn a_late_seal_still_takes_a_time_stamp_when_the_authority_answers() {
+    run(late_seal_stamped());
+}
+
+/// sign-L1: a day after the last signature the authority is still asked; when it answers, the seal carries its stamp.
+async fn late_seal_stamped() {
+    let (t, acme, asha, mira, settings, id) = waiting_seal(25).await;
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa"})), None).await.unwrap();
     t.maintenance(&acme).await;
-    let verdict = t.action(&asha, late, "verify", json!({})).await;
+    let verdict = t.action(&asha, id, "verify", json!({})).await;
+    assert_eq!(
+        (verdict["status"].clone(), verdict["valid"].clone(), verdict["seal"]["timestamp"].clone()),
+        (json!("Completed"), json!(true), json!(STAMPED_AT)),
+        "late, the seal still holds the authority's token: {verdict}"
+    );
+    let text = sealed_text(&t, &asha, id).await;
+    assert!(text.contains("time-stamped by a time-stamping authority"), "{text}");
+    assert!(!event_details(&t, &acme, id, "Completed").await.contains("Sealed without a time stamp"));
+}
+
+#[test]
+fn an_unreachable_authority_after_a_day_seals_without_a_stamp_and_says_so() {
+    run(unreachable_after_a_day());
+}
+
+/// sign-L1: unreachable (503) a day after the last signature: sealed without a stamp, and the certificate and the
+/// Completed event say why.
+async fn unreachable_after_a_day() {
+    let (t, acme, asha, _, _, id) = waiting_seal(25).await;
+    t.maintenance(&acme).await;
+    let verdict = t.action(&asha, id, "verify", json!({})).await;
     assert_eq!(
         (verdict["status"].clone(), verdict["valid"].clone(), verdict["seal"]["valid"].clone(), verdict["seal"]["timestamp"].clone()),
         (json!("Completed"), json!(true), json!(true), Value::Null),
         "{verdict}"
     );
+    let text = sealed_text(&t, &asha, id).await;
+    assert!(text.contains("not time-stamped: the time-stamping authority was unreachable for a day"), "{text}");
+    let details = event_details(&t, &acme, id, "Completed").await;
+    assert!(details.contains("Sealed without a time stamp: the authority was unreachable"), "{details}");
+}
+
+#[test]
+fn an_unreachable_authority_within_the_day_leaves_the_request_unsealed() {
+    run(unreachable_within_the_day());
+}
+
+/// sign-L1: unreachable an hour after the last signature: the seal fails and waits for upkeep to try again.
+async fn unreachable_within_the_day() {
+    let (t, acme, asha, _, _, id) = waiting_seal(1).await;
+    let outcome = ferrum_app_sign::maintenance(&t.k, acme.id).await;
+    assert!(matches!(outcome, Err(Error::Unavailable(_))), "the seal is not made: {outcome:?}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "{r:?}");
+}
+
+#[test]
+fn a_wrong_answer_from_the_authority_is_not_unreachable() {
+    run(wrong_answer_after_a_day());
+}
+
+/// review L-f: an authority that answers, but with something that is not a time stamp for this digest, is not
+/// "unreachable": a day late, the seal still waits (and says why) instead of going without a stamp.
+async fn wrong_answer_after_a_day() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut chunk = [0u8; 8192];
+            let _ = sock.read(&mut chunk).await;
+            let body = b"\x30\x03\x02\x01\x02";
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/timestamp-reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        }
+    });
+    let (t, acme, asha, mira, settings, id) = waiting_seal(25).await;
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_wrong", &format!("http://{addr}"))).await.expect("the wrong authority");
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa_wrong"})), None).await.unwrap();
+    let outcome = ferrum_app_sign::maintenance(&t.k, acme.id).await;
+    assert!(!matches!(outcome, Err(Error::Unavailable(_))), "a wrong answer is not unreachable: {outcome:?}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "never sealed unstamped: {r:?}");
+}
+
+#[test]
+fn a_missing_time_stamp_connection_never_seals_unstamped() {
+    run(missing_connection_after_a_day());
+}
+
+/// sign-L1 (the lead's question 2): the settings name a connection that does not exist (the old `time_stamped` half).
+/// Only an UNREACHABLE authority falls back after a day; a missing one is any other error: even a day late the seal is
+/// not made, the reason is kept for the sender, and upkeep keeps trying until the setting is put right.
+async fn missing_connection_after_a_day() {
+    let (t, acme, asha, mira, settings, id) = waiting_seal(25).await;
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "nowhere"})), None).await.unwrap();
+    let outcome = ferrum_app_sign::maintenance(&t.k, acme.id).await;
+    assert!(!matches!(outcome, Err(Error::Unavailable(_))), "a missing connection is not an unreachable authority: {outcome:?}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "never sealed unstamped: {r:?}");
+    // Put right, the next retry (its wait since the failure over) seals it with the authority's stamp.
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa"})), None).await.unwrap();
+    t.sql(&acme, "update e_sign_request set updated_at = now() - interval '1 hour' where tenant_id = $1 and id = $2", id).await.unwrap();
+    t.maintenance(&acme).await;
+    let verdict = t.action(&asha, id, "verify", json!({})).await;
+    assert_eq!((verdict["status"].clone(), verdict["seal"]["timestamp"].clone()), (json!("Completed"), json!(STAMPED_AT)), "{verdict}");
+}
+
+// ───────────────────────────── S11-G3-office ─────────────────────────────
+
+/// A Word file's bytes: a ZIP's magic, then anything.
+fn docx() -> Vec<u8> {
+    let mut b = b"PK\x03\x04".to_vec();
+    b.extend((0..512u32).map(|i| (i * 7 % 251) as u8));
+    b
+}
+
+/// A request for Cleo with `terms.docx` as its document: sent as it is made (`queued`), or a person's draft with a
+/// Signature box.
+async fn office_request(t: &T, sender: &Ctx, queued: bool) -> Uuid {
+    let mut d = json!({"title": "Terms", "document": t.upload(sender, "terms.docx", &docx()).await,
+        "signers": [{"role": "Client", "name": "Cleo", "email": "cleo@client.test"}]});
+    if queued {
+        d["send_on_create"] = json!(true);
+    } else {
+        d["fields"] = json!([field("Client", "Signature", "C", 1, 72, 600, 200, 50)]);
+    }
+    uid(&t.k.insert(sender, "SignRequest", obj(d)).await.expect("a request of an Office file"))
+}
+
+#[test]
+fn an_office_source_is_converted_outside_the_transaction() {
+    run(office_converted());
+}
+
+/// S11-G3-office: a request made to be sent with a Word file waits as a draft; upkeep has the PDF service make it a PDF
+/// with no transaction of the suite's open meanwhile, puts it in place (what it was made from kept) and sends it.
+async fn office_converted() {
+    let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+    let pool = sqlx::PgPool::connect(&url).await.expect("the stand-in's connection");
+    let (base, seen) = pdf_service(pool).await;
+    let t = boot(KernelSettings { pdf_url: Some(base), ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let id = office_request(&t, &asha, true).await;
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!((r["status"].clone(), r["converting"].clone(), r["page_count"].clone()), (json!("Draft"), json!(true), Value::Null), "{r:?}");
+    t.maintenance(&acme).await;
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!(r["status"], json!("Sent"), "made a PDF, then sent: {r:?}");
+    assert_eq!(r["converted_from"], json!(format!("terms.docx {}", sha(&docx()))));
+    assert!(r["page_count"].as_i64().is_some_and(|n| n > 0) && r["converting"] != json!(true), "{r:?}");
+    let file: Uuid = r["document"].as_str().unwrap()[7..].parse().unwrap();
+    let (name, kind, bytes) = t.k.read_file(&asha, file).await.unwrap();
+    assert!(name.ends_with(".pdf") && kind == "application/pdf" && bytes.starts_with(b"%PDF-"), "{name} {kind}");
+    let seen = seen.lock().unwrap();
+    assert!(seen.paths.len() == 1 && seen.paths[0].ends_with("/forms/libreoffice/convert"), "{:?}", seen.paths);
+    assert_eq!(seen.idle_in_transaction, vec![0], "no transaction was held open while the service worked");
+}
+
+#[test]
+fn a_draft_changed_during_conversion_is_not_overwritten() {
+    run(office_changed_meanwhile());
+}
+
+/// S11-G3-office: while the service works, the person puts a PDF on the draft (by another connection): the PDF made is
+/// not put over it, and is deleted.
+async fn office_changed_meanwhile() {
+    let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+    let pool = sqlx::PgPool::connect(&url).await.expect("the stand-in's connection");
+    let (base, seen) = pdf_service(pool).await;
+    let t = boot(KernelSettings { pdf_url: Some(base), ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let id = office_request(&t, &asha, false).await;
+    let mine = contract_pdf("The person's own");
+    let path = t.upload(&asha, "own.pdf", &mine).await;
+    // As the workspace (its rows are walled by tenant): the person's own PDF lands while the Office file is converted.
+    seen.lock().unwrap().then = Some(format!(
+        "begin; select set_config('ferrum.tenant_id', '{}', true); update e_sign_request set document = '{path}', page_count = null where id = '{id}'; commit;",
+        acme.id
+    ));
+    t.maintenance(&acme).await;
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!(r["document_sha256"], json!(sha(&mine)), "the person's PDF stays: {r:?}");
+    assert_eq!(r["converted_from"], Value::Null);
+    let made: i64 = t.scalar(&acme, "select count(*) from file_object where tenant_id = $1 and file_name = 'terms.pdf' and $2::uuid is not null", id).await;
+    assert_eq!(made, 0, "the PDF made from the Office file is deleted");
+}
+
+#[test]
+fn no_pdf_service_leaves_a_draft_and_says_why() {
+    run(office_without_a_service());
+}
+
+/// S11-G3-office: on a server with no PDF service, a request made to be sent with a Word file stays a draft, no longer
+/// sent by itself; its sender is told why, and the outbox says it failed.
+async fn office_without_a_service() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let id = office_request(&t, &asha, true).await;
+    t.maintenance(&acme).await;
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!((r["status"].clone(), r["converting"].clone(), r["send_on_create"].clone()), (json!("Draft"), json!(false), json!(false)), "{r:?}");
+    let told = t.notifications(&acme, &asha).await;
+    assert!(told.iter().any(|(_, body)| body.as_deref().is_some_and(|b| b.contains("Office files need the PDF service"))), "{told:?}");
+    let failed: i64 = t.scalar(&acme, "select count(*) from outbox where tenant_id = $1 and topic = 'sign.request_failed' and record_id = $2", id).await;
+    assert_eq!(failed, 1);
+}
+
+#[test]
+fn a_file_named_docx_that_is_not_one_is_refused_as_any_bad_pdf() {
+    run(not_really_office());
+}
+
+/// S11-G3-office: the name alone does not make an Office file: a `.docx` that is not one is refused as any file that is
+/// not a PDF.
+async fn not_really_office() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let junk: Vec<u8> = (0..512u32).map(|i| (i * 13 % 241) as u8 + 1).collect();
+    let d = json!({"title": "Junk", "document": t.upload(&asha, "junk.docx", &junk).await,
+        "signers": [{"role": "Client", "name": "Cleo", "email": "cleo@client.test"}]});
+    let m = refused(t.k.insert(&asha, "SignRequest", obj(d)).await, "invalid");
+    assert!(m.contains("the file is not a PDF"), "{m}");
+}
+
+#[test]
+fn send_is_refused_while_converting() {
+    run(send_while_converting());
+}
+
+/// S11-G3-office: a draft whose Word file is not yet a PDF cannot be sent.
+async fn send_while_converting() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let id = office_request(&t, &asha, false).await;
+    assert_eq!(t.get(&asha, "SignRequest", id).await["converting"], json!(true));
+    let m = refused(t.k.run_action(&asha, "SignRequest", id, "send", json!({})).await, "invalid");
+    assert!(m.contains("a document is still being made a PDF: try again in a minute"), "{m}");
+}
+
+#[test]
+fn the_address_brand_reaches_the_signing_page() {
+    run(address_brand());
+}
+
+/// S4-S1-lang: with no brand in Sign Settings, the fallback signing page wears the brand of the address it was reached at
+/// (the platform's `x-ferrum-brand`).
+async fn address_brand() {
+    let t = boot(KernelSettings::default()).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    t.k.insert(&acme.admin, "Brand", obj(json!({"brand_name": "Acme", "primary_color": "#112233"}))).await.unwrap();
+    let second = uid(&t.k.insert(&acme.admin, "Brand", obj(json!({"brand_name": "Acme Legal", "primary_color": "#aa3300"}))).await.unwrap());
+    let (_, token) = t.one_signer_request(&asha, "Branded", &contract_pdf("Branded")).await;
+    let page = t.site_with(&acme, "GET", &format!("/s/{token}"), &[("x-ferrum-brand", &second.to_string())], vec![]).await.expect("the page");
+    let html = String::from_utf8(page.body).unwrap();
+    assert!(html.contains(&format!("/_brand/acme/{second}.css")), "the address's brand: {html}");
+}
+
+// ───────────────────────────── sign-font ─────────────────────────────
+
+/// sign-font's setting: a PDF service stand-in (none when `service` is false) that prints a value as a one-page PDF, and a
+/// request for Cleo with a Signature and a Text field "Greeting" of 200 × 20 points. Answers the request, Cleo's link, the
+/// Greeting field's id and what the service saw.
+async fn greeting(service: bool) -> (T, Tenant, Ctx, Uuid, String, String, Arc<Mutex<Converted>>) {
+    let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+    let (base, seen) = pdf_service(sqlx::PgPool::connect(&url).await.expect("the stand-in's connection")).await;
+    seen.lock().unwrap().answer = Some(page_pdf(200, 20));
+    let t = boot(KernelSettings { pdf_url: service.then_some(base), ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let d = json!({"title": "Greeting", "document": t.upload(&asha, "g.pdf", &contract_pdf("Greeting")).await,
+        "signers": [{"role": "Client", "name": "Cleo", "email": "cleo@client.test"}],
+        "fields": [field("Client", "Signature", "S", 1, 72, 600, 200, 50),
+                   json!({"role": "Client", "field_type": "Text", "label": "Greeting", "page": 1, "x": 72, "y": 700, "width": 200, "height": 20, "required": false})]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let token = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    let field = field_id(&t.get(&asha, "SignRequest", id).await, "Greeting");
+    (t, acme, asha, id, token, field, seen)
+}
+
+/// The Greeting field's row of the request.
+async fn greeting_row(t: &T, asha: &Ctx, id: Uuid) -> Value {
+    t.get(asha, "SignRequest", id).await["fields"].as_array().unwrap().iter().find(|f| f["label"] == json!("Greeting")).unwrap().clone()
+}
+
+#[test]
+fn a_typed_devanagari_value_is_printed_by_the_pdf_service() {
+    run(devanagari_value());
+}
+
+/// sign-font: a value in a script the standard fonts cannot show is printed by the PDF service in a page the size of its
+/// box, kept beside the value, and placed in the box on the sealed page instead of `?` marks.
+async fn devanagari_value() {
+    let (t, acme, asha, id, token, greeting, seen) = greeting(true).await;
+    let body = json!({"consent": true, "signature": {"text": "Cleo"}, "values": {greeting: "राम कुमार"}});
+    t.sign(&acme, &token, None, body).await.unwrap();
+    let row = greeting_row(&t, &asha, id).await;
+    assert!(row["value"] == json!("राम कुमार") && row["value_file"].is_string(), "{row}");
+    let html = seen.lock().unwrap().bodies.join("\n");
+    assert!(html.contains("राम कुमार") && html.contains("size:200pt 20pt"), "{html}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_eq!(r["status"], json!("Completed"), "{}", r["seal_error"]);
+    let file: Uuid = r["sealed_document"].as_str().unwrap()[7..].parse().unwrap();
+    let sealed = lopdf::Document::load_mem(&t.k.read_file(&asha, file).await.unwrap().2).unwrap();
+    let page = String::from_utf8_lossy(&sealed.get_page_content(sealed.get_pages()[&1])).to_string();
+    assert!(page.contains("/Fv0 Do") && !page.contains("3f3f3f"), "the printed value, no question marks: {page}");
+}
+
+#[test]
+fn a_value_the_fonts_cannot_show_is_refused_without_a_pdf_service() {
+    run(no_service_for_a_value());
+}
+
+/// sign-font: with no PDF service the value is refused, with the words, and nothing of the submission is kept.
+async fn no_service_for_a_value() {
+    let (t, acme, asha, id, token, greeting, _) = greeting(false).await;
+    let body = json!({"consent": true, "signature": {"text": "Cleo"}, "values": {greeting: "नमस्ते"}});
+    let m = refused(t.sign(&acme, &token, None, body).await, "invalid");
+    assert!(m.contains("this value has characters the document's fonts cannot show, and this server has no PDF service to print them"), "{m}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert_ne!(signer_row(&r, "Client")["status"], json!("Signed"));
+    assert!(greeting_row(&t, &asha, id).await["value"].is_null(), "nothing stored");
+}
+
+#[test]
+fn a_hostile_value_is_escaped_in_the_html() {
+    run(hostile_value());
+}
+
+/// sign-font: a value goes into the page the service prints only escaped.
+async fn hostile_value() {
+    let (t, acme, _, _, token, greeting, seen) = greeting(true).await;
+    let body = json!({"consent": true, "signature": {"text": "Cleo"}, "values": {greeting: "<script>x</script>ک"}});
+    t.sign(&acme, &token, None, body).await.unwrap();
+    let html = seen.lock().unwrap().bodies.join("\n");
+    assert!(html.contains("&lt;script&gt;x&lt;/script&gt;ک") && !html.contains("<script>x"), "{html}");
+}
+
+#[test]
+fn a_latin_value_is_stamped_as_before() {
+    run(latin_value());
+}
+
+/// sign-font: a value the standard fonts show never reaches the PDF service.
+async fn latin_value() {
+    let (t, acme, asha, id, token, greeting, seen) = greeting(true).await;
+    let body = json!({"consent": true, "signature": {"text": "Cleo"}, "values": {greeting: "Hello"}});
+    t.sign(&acme, &token, None, body).await.unwrap();
+    assert!(seen.lock().unwrap().paths.is_empty(), "no call to the PDF service");
+    let row = greeting_row(&t, &asha, id).await;
+    assert!(row["value"] == json!("Hello") && row["value_file"].is_null(), "{row}");
+}
+
+// ───────────────────────────── S11-G8: payment at signing ─────────────────────────────
+
+/// A person's context as a request at a screen makes it, the step-up just taken (Payments' tests' `request_for`).
+async fn at_screen(t: &T, of: &Ctx) -> Ctx {
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    let entry = Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Token });
+    let c = t.k.request_ctx_as(of.tenant, of.user, None, "it".into(), &entry, true).await.expect("a request's context");
+    Ctx { proof: ferrum_kernel::controls::Proof::Person { at: Some(chrono::Utc::now()), staff: true }, ..c }
+}
+
+/// The stand-in provider's description (Payments' tests' `description`), its address filled in.
+fn fakepay_description(fake: &fakepay::Fake) -> Value {
+    let text = include_str!("common/fakepay.yaml");
+    let files: std::collections::BTreeMap<String, String> =
+        [("package.yaml".to_string(), format!("package: fakepay\nversion: 0.1.0\n{text}"))].into_iter().collect();
+    let pkg = ferrum_meta::catalog::load_package_files(&files).expect("fakepay.yaml");
+    serde_json::from_str(&pkg.manifest.connections[0]["description"].to_string().replace("BASE", &fake.base())).unwrap()
+}
+
+/// The provider's id of a payment's attempt (Payments' tests' `chosen`).
+fn chosen(pi: Uuid, attempt: i32) -> String {
+    let a = |n: i32| b"0123456789abcdefghijklmnopqrstuvwxyz"[n as usize] as char;
+    let mut out = format!("fp{}{}", a(attempt / 36), a(attempt % 36));
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &b in pi.as_bytes() {
+        buf = (buf << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(b"abcdefghijklmnopqrstuvwxyz234567"[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    out.push(b"abcdefghijklmnopqrstuvwxyz234567"[((buf << (5 - bits)) & 31) as usize] as char);
+    out
+}
+
+/// Payment at signing's world: a workspace with ERP, Payments and Sign's connector; its company, a stand-in provider, an
+/// account that holds a payment until it is captured (`holding`) and a manual one (`manual`); Asha sends, Mira manages
+/// payments.
+struct Shop {
+    acme: Tenant,
+    asha: Ctx,
+    mira: Ctx,
+    fake: fakepay::Fake,
+    holding: Uuid,
+    manual: Uuid,
+}
+
+impl T {
+    /// Runs the queued jobs until none is left.
+    async fn jobs(&self) {
+        for _ in 0..50 {
+            if self.k.run_jobs_once(8).await.expect("jobs") == 0 {
+                return;
+            }
+        }
+        panic!("jobs did not settle");
+    }
+
+    /// Hands every pending event to its sinks.
+    async fn dispatch(&self) {
+        while self.k.dispatch_outbox_once().await.unwrap_or(0) > 0 {}
+    }
+
+    /// A request for Pat (who pays `amount` through `account`) and Oli, both at once, sent: its id and both links.
+    async fn paid_request(&self, w: &Shop, title: &str, amount: &str, account: Uuid) -> Result<(Uuid, String, String), Error> {
+        let d = json!({"title": title, "document": self.upload(&w.asha, "p.pdf", &contract_pdf(title)).await, "signing_mode": "Parallel",
+            "payment_amount": amount, "payment_role": "Payer", "spay_account": account.to_string(),
+            "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test"}, {"role": "Other", "name": "Oli", "email": "oli@other.test"}],
+            "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50), field("Other", "Signature", "O", 1, 320, 600, 200, 50)]});
+        let id = uid(&self.k.insert(&w.asha, "SignRequest", obj(d)).await.unwrap());
+        let sent = self.k.run_action(&w.asha, "SignRequest", id, "send", json!({})).await?;
+        let link = |role: &str| token_of(sent["signers"].as_array().unwrap().iter().find(|l| l["role"] == json!(role)).unwrap()["url"].as_str().unwrap());
+        Ok((id, link("Payer"), link("Other")))
+    }
+
+    /// The payer asks for their payment page: `(status, answer)`.
+    async fn pay(&self, w: &Shop, token: &str) -> Result<(u16, Value), Error> {
+        self.json(&w.acme, "POST", &format!("/signing/{token}/payment"), None, Some(json!({}))).await
+    }
+
+    /// The payer pays on the stand-in's page; Payments reads it back and its events reach Sign.
+    async fn authorise(&self, w: &Shop, pi: Uuid, attempt: i32) {
+        self.jobs().await;
+        w.fake.pay(&chosen(pi, attempt));
+        self.k.run_action(&w.mira, "PaymentIntent", pi, "sync", Value::Null).await.expect("sync");
+        self.jobs().await;
+        self.dispatch().await;
+    }
+
+    /// The request's payment status and payment.
+    async fn payment_of(&self, w: &Shop, id: Uuid) -> (Value, Option<Uuid>) {
+        let r = self.get(&w.asha, "SignRequest", id).await;
+        (r["payment_status"].clone(), r["payment_ref"].as_str().and_then(|v| v.parse().ok()))
+    }
+}
+
+#[test]
+fn payment_at_signing() {
+    run(paying());
+}
+
+/// S11-G8 (CLOSE REVIEW: money): the signer who pays authorises the payment before signing; it is taken when everyone has
+/// signed, released when the request ends without that, and asked again when the authorisation lapses. Every movement is
+/// read back from Payments, each event taken once, another payment's event changing nothing.
+async fn paying() {
+    let fake = fakepay::Fake::start(&["USD"]).await;
+    let settings = KernelSettings {
+        public_url: Some("https://sign.acme.test".into()),
+        connection_hosts: vec!["127.0.0.1".into()],
+        webhooks_allow_private: true,
+        ..Default::default()
+    };
+    let t = boot_full(settings, vec![], None, true).await;
+    let acme = t.tenant("acme", &["sign", "payments", "sign_payments"], "UTC").await;
+    let admin = at_screen(&t, &acme.admin).await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User", "Payments User"]).await;
+    let mira = at_screen(&t, &t.user(&acme, "mira@acme.test", "Mira Chen", &["Payments Manager"]).await).await;
+    let sam = t.user(&acme, "sam@acme.test", "Sam Sign", &["Sign User"]).await;
+    let usd = uid(&t.list(&acme.admin, "Currency", json!({"code": "USD"})).await[0]);
+    let company =
+        uid(&t.k.insert(&acme.admin, "Company", obj(json!({"company_name": "Acme Ltd", "abbr": "ACME", "default_currency": usd}))).await.expect("company"));
+    let bank = uid(&t.list(&acme.admin, "Account", json!({"account_name": "Primary Bank", "company": company})).await[0]);
+    let customer = uid(&t.k.insert(&acme.admin, "Customer", obj(json!({"customer_name": "Globex"}))).await.expect("customer"));
+    let input: ferrum_kernel::connections::ConnectionInput = serde_json::from_value(json!({"name": "fakepay", "label": "fakepay",
+        "description": fakepay_description(&fake), "secrets": {"api_key": "sk_test_1", "webhook_secret": "whsec"}, "enabled": true}))
+    .unwrap();
+    let conn = ferrum_app_payments::save_connection(&t.k, acme.id, None, &input).await.expect("the stand-in provider");
+    let account = |name: &str, conn: Option<Uuid>, capture: &str| {
+        let v = json!({"account_name": name, "company": company, "connection_id": conn.map(|c| c.to_string()), "currency": usd, "capture": capture,
+                       "clearing_account": bank, "default_customer": customer, "instructions": "Pay to account 12345"});
+        let (t, admin) = (&t, &admin);
+        async move { uid(&t.k.insert(admin, "PaymentAccount", obj(v)).await.unwrap_or_else(|e| panic!("account: {e:?}"))) }
+    };
+    let holding = account("Held cards", Some(conn), "Manual").await;
+    let manual = account("Bank transfer", None, "Automatic").await;
+    t.jobs().await;
+    assert_eq!(t.k.get(&acme.admin, "PaymentAccount", holding, false).await.unwrap()["holds_money"], json!(true), "the stand-in's account holds money");
+    let w = Shop { acme, asha, mira, fake, holding, manual };
+    {
+        // review L-i: a maker who may not see the payment account cannot send money's way through it.
+        let d = json!({"title": "Not mine", "document": t.upload(&sam, "s.pdf", &contract_pdf("Not mine")).await, "payment_amount": "5.00", "payment_role": "Payer",
+            "spay_account": holding.to_string(), "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test"}],
+            "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50)]});
+        // The platform may already refuse the link to a record Sam cannot see; else Sign refuses it at send.
+        match t.k.insert(&sam, "SignRequest", obj(d)).await {
+            Ok(made) => {
+                let m = refused(t.k.run_action(&sam, "SignRequest", uid(&made), "send", json!({})).await, "invalid");
+                assert!(m.contains("you may not use this payment account"), "{m}");
+            }
+            Err(e) => panic!("the draft is kept, the account refused at send: {e:?}"),
+        }
+    }
+    let notices = || {
+        let (t, w) = (&t, &w);
+        async move {
+            t.notifications(&w.acme, &w.asha)
+                .await
+                .into_iter()
+                .map(|(title, body)| format!("{title} {}", body.unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
+    };
+
+    // an_account_that_cannot_hold_money_is_refused_at_send
+    let m = refused(t.paid_request(&w, "Manual", "500.00", w.manual).await, "invalid");
+    assert!(m.contains("this payment account cannot hold a payment until signing completes"), "{m}");
+    // review L-a: never rounded silently: an amount finer than the currency is refused at send.
+    let m = refused(t.paid_request(&w, "Fine", "500.005", w.holding).await, "invalid");
+    assert!(m.contains("500.005 is finer than USD allows (2 decimal places)"), "{m}");
+
+    // the_payer_cannot_sign_before_authorisation
+    let (r1, pat, oli) = t.paid_request(&w, "Lease", "500.00", w.holding).await.expect("sent");
+    let body = json!({"consent": true, "signature": {"text": "Pat"}});
+    let m = refused(t.sign(&w.acme, &pat, None, body.clone()).await, "invalid");
+    assert!(m.contains("pay before you sign"), "{m}");
+
+    // only_the_payer_on_their_own_step_starts_one_payment_on_the_makers_terms (the lead's question 1: Payments is called
+    // with Sign's rights, so what a signer can make it do is everything this route lets them do).
+    let payments_of = |r: Uuid| {
+        let (t, w) = (&t, &w);
+        async move { t.scalar::<i64>(&w.acme, "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text", r).await }
+    };
+    let m = refused(t.pay(&w, &oli).await, "forbidden");
+    assert!(m.contains("another signer pays"), "{m}");
+    assert_eq!(payments_of(r1).await, 0, "a signer who does not pay starts nothing");
+    t.sign(&w.acme, &oli, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.expect("the other signer is not held by the payment");
+    {
+        // A Sequential request where the payer signs second: before their turn they start nothing.
+        let d = json!({"title": "Turn", "document": t.upload(&w.asha, "q.pdf", &contract_pdf("Turn")).await, "signing_mode": "Sequential",
+            "payment_amount": "75.00", "payment_role": "Payer", "spay_account": w.holding.to_string(),
+            "signers": [{"role": "Other", "name": "Oli", "email": "oli@other.test", "signing_order": 1}, {"role": "Payer", "name": "Pat", "email": "pat@payer.test", "signing_order": 2}],
+            "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50), field("Other", "Signature", "O", 1, 320, 600, 200, 50)]});
+        let seq = uid(&t.k.insert(&w.asha, "SignRequest", obj(d)).await.unwrap());
+        t.k.run_action(&w.asha, "SignRequest", seq, "send", json!({})).await.expect("sent");
+        let row = signer_row(&t.get(&w.asha, "SignRequest", seq).await, "Payer");
+        let early = token_for(&t.key(&w.acme).await, w.acme.id, seq, uid(&row), "pat@payer.test");
+        let m = refused(t.pay(&w, &early).await, "forbidden");
+        assert!(m.contains("not your turn"), "{m}");
+        assert_eq!(payments_of(seq).await, 0, "no payment before the payer's own step");
+    }
+    {
+        // review L-e: with a code asked, the payment page opens only once the code is confirmed.
+        let d = json!({"title": "Coded", "document": t.upload(&w.asha, "c.pdf", &contract_pdf("Coded")).await, "verify_identity": "Text Code",
+            "payment_amount": "10.00", "payment_role": "Payer", "spay_account": w.holding.to_string(),
+            "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test", "phone": "+15550001111"}],
+            "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50)]});
+        let coded = uid(&t.k.insert(&w.asha, "SignRequest", obj(d)).await.unwrap());
+        let sent = t.action(&w.asha, coded, "send", json!({})).await;
+        let link = token_of(sent["signers"][0]["url"].as_str().unwrap());
+        let m = refused(t.pay(&w, &link).await, "forbidden");
+        assert!(m.contains("confirm who you are before paying"), "{m}");
+        assert_eq!(payments_of(coded).await, 0, "a forwarded link opens no payment page");
+    }
+    // Whatever the payer posts, the payment is the maker's: the amount, the account, this request.
+    let (_, first) = t
+        .json(
+            &w.acme,
+            "POST",
+            &format!("/signing/{pat}/payment"),
+            None,
+            Some(json!({"amount": "1.00", "account": w.manual.to_string(), "id": Uuid::now_v7().to_string(), "refund": true})),
+        )
+        .await
+        .expect("a payment page");
+    assert_eq!(first.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["pay_url".to_string()]), "the answer is the page only: {first}");
+    let url = first["pay_url"].as_str().expect("pay_url").to_string();
+    let (status, pi) = t.payment_of(&w, r1).await;
+    assert_eq!(status, json!("Awaiting"));
+    let pi = pi.expect("the payment");
+    let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi, false).await.unwrap();
+    assert_eq!(
+        (p["capture"].clone(), p["source_entity"].clone(), p["purpose"].clone(), p["amount"].as_str().and_then(|a| a.parse::<rust_decimal::Decimal>().ok())),
+        (json!("Manual"), json!("SignRequest"), json!("signing"), Some(rust_decimal::Decimal::from(500))),
+        "{p:?}"
+    );
+    assert_eq!(
+        (p["account"].clone(), p["source_id"].clone()),
+        (json!(w.holding.to_string()), json!(r1.to_string())),
+        "the maker's account, this request: {p:?}"
+    );
+    // The signer's page shows their own request's payment and nothing of the payment itself (no id, no page of another).
+    let (_, page) = t.view(&w.acme, &pat, None).await.expect("the page");
+    let mut keys: Vec<String> = page["payment"].as_object().expect("payment").keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["amount", "currency", "mine", "status"], "{page}");
+    assert!(!page.to_string().contains(&pi.to_string()), "the payment's id is not shown: {page}");
+    // review H2: nothing of a signer's link reaches Payments: not its record, not the receipts of the calls Sign made.
+    assert!(p["return_url"].is_null(), "{p:?}");
+    for needle in [pat.clone(), "/sign/s/".to_string()] {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let leaked: i64 = sqlx::query_scalar(
+            "select (select count(*) from e_payment_intent p where p.tenant_id = $1 and to_jsonb(p)::text like $2) \
+             + (select count(*) from logic_effect l where l.tenant_id = $1 and l.capability like 'payments.%' and l.result::text like $2)",
+        )
+        .bind(w.acme.id)
+        .bind(format!("%{needle}%"))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(leaked, 0, "{needle} reached Payments");
+    }
+    let (_, again) = t.pay(&w, &pat).await.expect("the same page");
+    assert_eq!(again["pay_url"], json!(url), "a payable payment is answered again");
+    let made: i64 = t.scalar(&w.acme, "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text", r1).await;
+    assert_eq!(made, 1, "one payment");
+
+    // an_authorisation_event_repeated_is_harmless
+    t.authorise(&w, pi, 1).await;
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Authorized"));
+    assert_eq!(t.count(&w.acme, r1, "Payment Authorized").await, 1);
+    {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let (topic, entity, record, payload): (String, Option<String>, Option<Uuid>, Value) = sqlx::query_as(
+            "select topic, entity, record_id, payload from outbox where tenant_id = $1 and topic = 'payments.intent_authorized' and record_id = $2 limit 1",
+        )
+        .bind(w.acme.id)
+        .bind(pi)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, &topic, entity.as_deref(), record, payload).await.unwrap();
+        sqlx::query("update outbox set processed_at = null where tenant_id = $1 and topic = 'payments.intent_authorized' and record_id = $2")
+            .bind(w.acme.id)
+            .bind(pi)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    t.dispatch().await;
+    t.dispatch().await;
+    assert_eq!(t.count(&w.acme, r1, "Payment Authorized").await, 1, "the same authorisation, told again, is recorded once");
+    // A second press once authorised starts nothing.
+    let m = refused(t.pay(&w, &pat).await, "invalid");
+    assert!(m.contains("your payment is already made"), "{m}");
+    assert_eq!(payments_of(r1).await, 1);
+
+    // completion_asks_the_capture_and_the_event_marks_it_captured
+    let (_, done) = t.sign(&w.acme, &pat, None, body.clone()).await.expect("the payer signs");
+    assert_eq!(done["request_status"], json!("Completed"));
+    let both: (String, Option<String>) = {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let v = sqlx::query_as("select status, payment_status from e_sign_request where tenant_id = $1 and id = $2")
+            .bind(w.acme.id)
+            .bind(r1)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        v
+    };
+    assert_eq!(both, ("Completed".to_string(), Some("Capturing".to_string())), "completed and the capture asked in one commit");
+    t.jobs().await;
+    t.dispatch().await;
+    t.maintenance(&w.acme).await;
+    t.jobs().await;
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Captured"));
+    let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi, false).await.unwrap();
+    assert!(p["captured_amount"].as_str().is_some_and(|a| a.starts_with("500")), "{p:?}");
+    assert_eq!(w.fake.calls(&format!("POST /payments/{}/capture", chosen(pi, 1))), 1, "one capture at the provider");
+
+    // capture_once (the lead's question 3): a second press, a replay of the signing link, and retried jobs and events each
+    // leave one payment and one capture.
+    let _ = t.pay(&w, &pat).await;
+    let _ = t.sign(&w.acme, &pat, None, body.clone()).await;
+    let _ = t.sign(&w.acme, &oli, None, json!({"consent": true, "signature": {"text": "Oli"}})).await;
+    {
+        // Every event of this payment delivered again, as a retried dispatch would.
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        sqlx::query("update outbox set processed_at = null where tenant_id = $1 and record_id = $2").bind(w.acme.id).bind(pi).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    for _ in 0..2 {
+        t.maintenance(&w.acme).await;
+        t.jobs().await;
+        t.dispatch().await;
+    }
+    t.sql(&w.acme, "update e_sign_request set updated_at = now() - interval '1 hour' where tenant_id = $1 and id = $2", r1).await.unwrap();
+    t.maintenance(&w.acme).await;
+    t.jobs().await;
+    assert_eq!(payments_of(r1).await, 1, "one payment");
+    assert_eq!(w.fake.calls(&format!("POST /payments/{}/capture", chosen(pi, 1))), 1, "one capture at the provider");
+    assert_eq!(t.count(&w.acme, r1, "Payment Captured").await, 1, "the capture is recorded once on the request");
+    // The capture Sign asked, under its key: one receipt at the gate.
+    let keyed: i64 = {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let n = sqlx::query_scalar(
+            "select count(*) from logic_effect where tenant_id = $1 and capability = 'payments.payment_intent.capture' and effect_key like $2",
+        )
+        .bind(w.acme.id)
+        .bind(format!("%sign-capture:{r1}%"))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        n
+    };
+    assert_eq!(keyed, 1, "one capture under the request's key");
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Captured"));
+    let refunds: i64 = t.scalar(&w.acme, "select count(*) from e_payment_refund where tenant_id = $1 and intent = $2", pi).await;
+    assert_eq!(refunds, 0, "nothing a signer does refunds");
+
+    // review L-d: a refund after the capture shows on the request, never "taken". Payments' refund at the provider is its
+    // own suite's: here the payment reads refunded (as Payments records a succeeded refund) and its event reaches Sign.
+    t.sql(&w.acme, "update e_payment_intent set refunded_amount = captured_amount where tenant_id = $1 and id = $2", pi).await.unwrap();
+    {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let payload = json!({"refund": Uuid::now_v7().to_string(), "intent": pi.to_string(), "source_entity": "SignRequest", "source_id": r1.to_string(),
+            "amount": "500", "status": "Succeeded"});
+        ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, "payments.refund_succeeded", Some("PaymentRefund"), None, payload).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Refunded"), "given back, not taken");
+
+    // a_refused_capture_leaves_the_request_completed_and_says_so
+    let (r2, pat2, oli2) = t.paid_request(&w, "Refused", "500.00", w.holding).await.expect("sent");
+    t.sign(&w.acme, &oli2, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.unwrap();
+    t.pay(&w, &pat2).await.expect("a payment page");
+    let pi2 = t.payment_of(&w, r2).await.1.unwrap();
+    t.authorise(&w, pi2, 1).await;
+    w.fake.fault(&format!("POST /payments/{}/capture", chosen(pi2, 1)), fakepay::Fault::Answer(400, json!({"error": {"code": "IR_14", "message": "refused"}})));
+    t.sign(&w.acme, &pat2, None, body.clone()).await.unwrap();
+    t.jobs().await;
+    t.dispatch().await;
+    let r = t.get(&w.asha, "SignRequest", r2).await;
+    assert!(r["status"] == json!("Completed") && r["sealed_document"].is_string(), "the document is completed whatever the payment: {r:?}");
+    assert_eq!(r["payment_status"], json!("Capture Failed"));
+    assert!(notices().await.contains("could not be taken"), "{}", notices().await);
+
+    // decline_voids_the_authorisation
+    let (r3, pat3, oli3) = t.paid_request(&w, "Declined", "500.00", w.holding).await.expect("sent");
+    t.pay(&w, &pat3).await.expect("a payment page");
+    let pi3 = t.payment_of(&w, r3).await.1.unwrap();
+    t.authorise(&w, pi3, 1).await;
+    t.json(&w.acme, "POST", &format!("/signing/{oli3}/decline"), None, Some(json!({"reason": "Not for me"}))).await.expect("declined");
+    assert_eq!(t.payment_of(&w, r3).await.0, json!("Voiding"));
+    t.jobs().await;
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r3).await.0, json!("Voided"));
+    assert_eq!(t.k.get(&acme_admin(&w), "PaymentIntent", pi3, false).await.unwrap()["status"], json!("Voided"));
+
+    // money_after_a_decline_is_returned_by_payments
+    let trail = t.trail(&w.acme, r3).await.len();
+    {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let payload =
+            json!({"intent": pi3.to_string(), "source_entity": "SignRequest", "source_id": r3.to_string(), "purpose": "signing", "status": "Captured"});
+        ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, "payments.intent_late", Some("PaymentIntent"), Some(pi3), payload).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r3).await.0, json!("Voided"), "money after a decline is Payments' to give back");
+    assert_eq!(t.trail(&w.acme, r3).await.len(), trail);
+
+    // a_lapsed_authorisation_asks_again
+    let (r4, pat4, _) = t.paid_request(&w, "Lapsed", "500.00", w.holding).await.expect("sent");
+    t.pay(&w, &pat4).await.expect("a payment page");
+    let pi4 = t.payment_of(&w, r4).await.1.unwrap();
+    t.authorise(&w, pi4, 1).await;
+    w.fake.set(&chosen(pi4, 1), "cancelled");
+    t.k.run_action(&w.mira, "PaymentIntent", pi4, "sync", Value::Null).await.expect("sync");
+    t.jobs().await;
+    t.dispatch().await;
+    let r = t.get(&w.asha, "SignRequest", r4).await;
+    assert_eq!((r["payment_status"].clone(), r["payment_attempt"].clone()), (json!("Lapsed"), json!(1)), "{r:?}");
+    refused(t.sign(&w.acme, &pat4, None, body.clone()).await, "invalid");
+    let (_, again) = t.pay(&w, &pat4).await.expect("a new payment page");
+    let pi4b = t.payment_of(&w, r4).await.1.unwrap();
+    assert!(pi4b != pi4 && again["pay_url"].is_string(), "a new payment, under the attempt's key");
+    let made: i64 = t.scalar(&w.acme, "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text", r4).await;
+    assert_eq!(made, 2);
+
+    // a_payment_of_another_request_changes_nothing
+    let (r5, pat5, _) = t.paid_request(&w, "Foreign", "500.00", w.holding).await.expect("sent");
+    t.pay(&w, &pat5).await.expect("a payment page");
+    let pi5 = t.payment_of(&w, r5).await.1.unwrap();
+    t.jobs().await;
+    w.fake.pay(&chosen(pi5, 1));
+    t.k.run_action(&w.mira, "PaymentIntent", pi5, "sync", Value::Null).await.expect("sync");
+    t.jobs().await;
+    {
+        // Its own events are held back: only another payment's event reaches Sign.
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        sqlx::query("update outbox set processed_at = now() where tenant_id = $1 and record_id = $2 and processed_at is null")
+            .bind(w.acme.id)
+            .bind(pi5)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let payload = json!({"intent": Uuid::now_v7().to_string(), "source_entity": "SignRequest", "source_id": r5.to_string(), "purpose": "signing", "status": "Authorized"});
+        ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, "payments.intent_authorized", Some("PaymentIntent"), None, payload).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r5).await.0, json!("Awaiting"), "another payment's event moves nothing");
+
+    // review M2: guards each caught by its own assertion.
+    let closing = |intent: Uuid| {
+        let (t, w) = (&t, &w);
+        async move {
+            let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+            let payload = json!({"intent": intent.to_string(), "source_entity": "SignRequest", "source_id": r5.to_string(), "purpose": "signing",
+                "status": "Open", "payable_until": "tomorrow noon"});
+            ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, "payments.intent_closing", Some("PaymentIntent"), Some(intent), payload).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let told = || {
+        let n = &notices;
+        async move { n().await.matches("may still take money").count() }
+    };
+    // Another payment's event names this request: it is not this request's payment, so the sender hears nothing.
+    closing(Uuid::now_v7()).await;
+    t.dispatch().await;
+    assert_eq!(told().await, 0, "another payment's closing is not this request's");
+    // The request's own payment's event, delivered twice (the same event): claimed once, told once.
+    closing(pi5).await;
+    t.dispatch().await;
+    assert_eq!(told().await, 1, "its own payment's closing is told");
+    t.sql(&w.acme, "update outbox set processed_at = null where tenant_id = $1 and topic = 'payments.intent_closing' and record_id = $2", pi5).await.unwrap();
+    t.dispatch().await;
+    assert_eq!(told().await, 1, "the same event delivered again is taken once");
+    // The terms of a sent request do not change, even by a system edit (which a person's corrections check lets through).
+    let system = ferrum_domain::util::sys(&w.asha);
+    let m = refused(t.k.update(&system, "SignRequest", r5, obj(json!({"payment_amount": "1.00"})), None).await, "invalid");
+    assert!(m.contains("the payment of a sent request does not change"), "{m}");
+    let m = refused(t.k.update(&system, "SignRequest", r5, obj(json!({"spay_account": w.manual.to_string()})), None).await, "invalid");
+    assert!(m.contains("the payment of a sent request does not change"), "{m}");
+    assert_eq!(t.get(&w.asha, "SignRequest", r5).await["spay_account"], json!(w.holding.to_string()));
+
+    // a_hold_that_lapses_after_the_payer_signed_is_not_collected_and_asked_again (review M1, the lead's decision): the
+    // signing completes, the payment reads Not Collected (never Taken), the sender is told at once, and Ask for Payment
+    // Again makes one new payment, once per press.
+    let (r6, pat6, oli6) = t.paid_request(&w, "Lapsed hold", "120.00", w.holding).await.expect("sent");
+    t.pay(&w, &pat6).await.expect("a payment page");
+    let pi6 = t.payment_of(&w, r6).await.1.unwrap();
+    t.authorise(&w, pi6, 1).await;
+    t.sign(&w.acme, &pat6, None, body.clone()).await.expect("the payer signs");
+    w.fake.set(&chosen(pi6, 1), "cancelled");
+    t.k.run_action(&w.mira, "PaymentIntent", pi6, "sync", Value::Null).await.expect("sync");
+    t.jobs().await;
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r6).await.0, json!("Lapsed"), "the stand-in reports the hold lapsed");
+    assert!(notices().await.contains("lapsed after the payer signed"), "{}", notices().await);
+    let (_, done) = t.sign(&w.acme, &oli6, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.expect("the last signer signs");
+    assert_eq!(done["request_status"], json!("Completed"), "every party signed");
+    let r = t.get(&w.asha, "SignRequest", r6).await;
+    assert!(r["payment_status"] == json!("Not Collected") && r["sealed_document"].is_string(), "{r:?}");
+    assert_eq!(w.fake.calls(&format!("POST /payments/{}/capture", chosen(pi6, 1))), 0, "nothing is taken");
+    assert!(event_details(&t, &w.acme, r6, "Payment Failed").await.contains("Not collected: the hold lapsed"));
+    assert!(notices().await.contains("was not collected: the hold lapsed"), "{}", notices().await);
+    let asked = t.action(&w.asha, r6, "ask_payment", json!({})).await;
+    assert_eq!((asked["payment_status"].clone(), asked["emailed"].clone()), (json!("Awaiting"), json!(false)), "{asked}");
+    assert!(asked["pay_url"].is_string(), "no mail here: the page is answered to the sender: {asked}");
+    let pi6b = t.payment_of(&w, r6).await.1.unwrap();
+    assert_ne!(pi6b, pi6);
+    let again = t.k.run_action(&w.asha, "SignRequest", r6, "ask_payment", json!({})).await;
+    assert!(again.is_err(), "a second press while it is asked makes nothing: {again:?}");
+    assert_eq!(payments_of(r6).await, 2, "one new payment for the press");
+    let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi6b, false).await.unwrap();
+    assert_eq!((p["account"].clone(), p["capture"].clone()), (json!(w.holding.to_string()), json!("Automatic")), "{p:?}");
+    assert!(p["amount"].as_str().is_some_and(|a| a.starts_with("120")), "{p:?}");
+    t.authorise(&w, pi6b, 1).await;
+    t.jobs().await;
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r6).await.0, json!("Captured"), "taken once paid");
+
+    // a_digital_payer_signs_only_after_paying (review H1): the provider path holds the same rule as the page's.
+    {
+        let (seen, authority, _) = providers(&t, &w.acme).await;
+        let d = json!({"title": "Digital", "document": t.upload(&w.asha, "dg.pdf", &contract_pdf("Digital")).await, "signature_level": "Qualified",
+            "signing_provider": "qtsp", "payment_amount": "20.00", "payment_role": "Payer", "spay_account": w.holding.to_string(),
+            "signers": [{"role": "Payer", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
+            "fields": [field("Payer", "Signature", "A", 1, 72, 600, 200, 50)]});
+        let dg = uid(&t.k.insert(&w.asha, "SignRequest", obj(d)).await.unwrap());
+        let sent = t.action(&w.asha, dg, "send", json!({})).await;
+        let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
+        acting_for(&seen, &authority, "Ana Alves", "ana@client.test");
+        assert!(provider_round(&t, &w.acme, &ana).await.ends_with("provider=done"), "phase 1: who they are");
+        let m = refused(t.json(&w.acme, "POST", &format!("/signing/{ana}/provider/start"), None, Some(json!({}))).await, "invalid");
+        assert!(m.contains("pay before you sign"), "{m}");
+        assert_eq!(seen.lock().unwrap().signed, 0, "no signature at the trust service");
+        assert_ne!(signer_row(&t.get(&w.asha, "SignRequest", dg).await, "Payer")["status"], json!("Signed"), "no payment, no signature");
+    }
+
+    // without_the_connector_a_payment_request_is_refused_at_send
+    let globex = t.tenant("globex", &["sign"], "UTC").await;
+    let gina = t.user(&globex, "gina@globex.test", "Gina", &["Sign User"]).await;
+    let d = json!({"title": "No connector", "document": t.upload(&gina, "n.pdf", &contract_pdf("No connector")).await, "payment_amount": "10", "payment_role": "Payer",
+        "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test"}], "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&gina, "SignRequest", obj(d)).await.unwrap());
+    let m = refused(t.k.run_action(&gina, "SignRequest", id, "send", json!({})).await, "invalid");
+    assert!(m.contains("collecting a payment needs the Payments app and Sign's Payments connector (sign_payments)"), "{m}");
+}
+
+/// The workspace's administrator (reads any payment).
+fn acme_admin(w: &Shop) -> Ctx {
+    w.acme.admin.clone()
 }

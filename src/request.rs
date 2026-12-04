@@ -147,8 +147,8 @@ impl DocHook for RequestHook {
     }
 
     async fn after_save(&self, hc: &mut HookCtx<'_>, doc: &Doc, old: Option<&Doc>) -> Result<()> {
-        // Sent as soon as its document is ready (see envelope.rs).
-        if crate::b(doc, "send_on_create") && status(doc) == "Draft" && !rows(doc, "fields").is_empty() {
+        // Sent as soon as its document is ready (see envelope.rs): an Office file is made a PDF first, by upkeep.
+        if crate::b(doc, "send_on_create") && status(doc) == "Draft" && !rows(doc, "fields").is_empty() && !crate::b(doc, "converting") {
             send(hc, doc).await?;
             return Ok(());
         }
@@ -166,7 +166,7 @@ impl DocHook for RequestHook {
     }
 
     async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
-        if !["send", "remind", "resend", "void", "verify", "signing_link"].contains(&name) {
+        if !["send", "remind", "resend", "void", "verify", "signing_link", "ask_payment"].contains(&name) {
             return Ok(None);
         }
         // The kernel locked the row; read it again so the signers are current (see `lock_request`).
@@ -179,6 +179,7 @@ impl DocHook for RequestHook {
             "void" => void(hc, doc, params).await?,
             "verify" => verify(hc.kernel, hc.ctx, hc.tx, doc).await?,
             "signing_link" => signing_link(hc, doc, params).await?,
+            "ask_payment" => crate::payments::ask(hc.kernel, hc.ctx, hc.tx, doc).await?,
             _ => return Ok(None),
         }))
     }
@@ -300,17 +301,22 @@ pub(crate) async fn send(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<Value> {
     if status(doc) != "Draft" {
         return Err(Error::invalid("only draft requests can be sent"));
     }
+    if crate::b(doc, "converting") {
+        return Err(Error::invalid("a document is still being made a PDF: try again in a minute"));
+    }
     let mut errors = check_sendable(doc);
     // The provider named must be one, of the kind the request needs.
     if let Some(name) = crate::provider::connection_of(doc).filter(|_| errors.is_empty()) {
         let wanted = if crate::provider::digital(doc) { "signing" } else { "identity" };
         let field = if wanted == "signing" { "signing_provider" } else { "identity_provider" };
-        match crate::provider::load(hc.tx, ctx.tenant, name).await {
+        match crate::provider::load(hc.tx, ctx.tenant, name, k.settings.webhooks_allow_private).await {
             Ok(p) if p.role == "signing" || wanted == "identity" => {}
             Ok(_) => errors.push(FieldError::new(field, format!("{name} only confirms who people are; a trust service signs"))),
             Err(e) => errors.push(FieldError::new(field, e.to_string())),
         }
     }
+    // A payment collected at signing: the connector, an account that can hold it, the role that pays.
+    crate::payments::check_send(k, ctx, hc.tx, doc, &mut errors).await?;
     if !errors.is_empty() {
         return Err(Error::Validation(errors));
     }
@@ -422,6 +428,14 @@ async fn signing_link(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result
         None | Some(Value::Null) => 15,
         Some(v) => v.as_i64().filter(|m| (1..=60).contains(m)).ok_or_else(|| Error::field("minutes", "1 to 60"))?,
     };
+    // Where the page sends the signer when they are done: only an https address of this workspace's own.
+    let return_url = match params.get("return_url").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+        Some(u) => {
+            return_url_ok(k, ctx.tenant, u).await?;
+            Some(u.to_string())
+        }
+        None => None,
+    };
     let embed = params.get("embed").and_then(Value::as_bool).unwrap_or(false);
     if embed && k.embedders(ctx.tenant, "sign/s").await?.is_empty() {
         return Err(Error::field("embed", "no site may frame the signing page: allow one first (Sign Settings, Allow Embedding)"));
@@ -437,6 +451,8 @@ async fn signing_link(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result
         }
         set_signer(k, &elevated(ctx), hc.tx, doc_id(&sg)?, json!({"hosted_by": ctx.email.to_lowercase()})).await?;
     }
+    // Each link issued replaces the address (one issued without it clears it).
+    set_signer(k, &elevated(ctx), hc.tx, doc_id(&sg)?, json!({"return_url": return_url})).await?;
     let out = Outbox::load(k, ctx, hc.tx).await?;
     let (url, until) = out.session_link(doc, &sg, minutes, embed)?;
     let detail = match in_person {
@@ -445,6 +461,22 @@ async fn signing_link(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result
     };
     event::record(k, &elevated(ctx), hc.tx, doc, Entry::new("Link Issued", &ctx.email).signer(&sg).details(detail)).await?;
     Ok(json!({"url": url, "expires_at": ts(until)}))
+}
+
+/// A return address of this workspace's own: https, at most 2000 characters, on the public address's host or one the
+/// workspace holds (Payments' rule).
+async fn return_url_ok(k: &Kernel, tenant: Uuid, url: &str) -> Result<()> {
+    let refuse = || Error::field("return_url", "the signer is sent back only to an https address of this workspace");
+    if url.len() > 2000 {
+        return Err(refuse());
+    }
+    let host = url.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#']).next()).filter(|h| !h.is_empty() && !h.contains('@')).ok_or_else(refuse)?;
+    let host = host.split(':').next().unwrap_or_default().to_lowercase();
+    let public = k.settings.public_url.as_deref().and_then(|u| u.split("://").nth(1)).and_then(|r| r.split(['/', ':']).next()).map(str::to_lowercase);
+    if public.as_deref() == Some(host.as_str()) || k.tenant_for_host(&host).await? == Some(tenant) {
+        return Ok(());
+    }
+    Err(refuse())
 }
 
 /// Sends the invitation again: to everyone whose turn it is, or to one signer (`signer`: a row
@@ -510,7 +542,7 @@ async fn void(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result<Value> 
         },
     )
     .await?;
-    crate::envelope::ended(hc.tx, ctx, &voided, "Voided").await?;
+    crate::envelope::ended(k, hc.tx, ctx, &voided, "Voided").await?;
     if crate::can_email(k) {
         let out = Outbox::load(k, ctx, hc.tx).await?;
         for sg in rows(&voided, "signers").iter().filter(|r| matches!(s(r, "status"), Some("Sent" | "Viewed" | "Signed"))) {

@@ -20,12 +20,22 @@ export interface SignerDraft {
   hasCode: boolean;
   /** A mailed link, or hosted here in person (a page another app opens is set by that app). */
   delivery: Delivery;
+  /** Advanced and Qualified: the identity number on their certificate (for one that names no e-mail address). */
+  identityNumber?: string;
+}
+
+/** A payment collected at signing (only where Sign's Payments connector is installed). */
+export interface PaymentDraft {
+  amount: string;
+  role: string;
+  account: string;
 }
 
 export interface Draft {
   title: string;
   message: string;
   signing_mode: "Sequential" | "Parallel";
+  payment?: PaymentDraft;
   /** `YYYY-MM-DD`, or empty for the workspace's default. */
   expires_on: string;
   signers: SignerDraft[];
@@ -47,8 +57,11 @@ export const draftOf = (r: SignRequest): Draft => ({
     accessCode: "",
     hasCode: !!s.access_code_hash,
     delivery: s.delivery ?? "Email",
+    ...(s.identity_number ? { identityNumber: s.identity_number } : {}),
   })),
   boxes: toBoxes(r.fields ?? []),
+  // The connector adds its account field to the record: only then can a payment be collected.
+  ...("spay_account" in r ? { payment: { amount: r.payment_amount == null ? "" : String(r.payment_amount), role: r.payment_role ?? "", account: r.spay_account ?? "" } } : {}),
 });
 
 /** What is saved: the whole draft, signers and boxes as the full lists the API takes. */
@@ -64,9 +77,12 @@ export const bodyOf = (d: Draft) => ({
     email: s.email.trim() || null,
     signing_order: s.signing_order,
     delivery: s.delivery,
+    // Sent once there is one, or once it was edited (cleared: null).
+    ...(s.identityNumber !== undefined ? { identity_number: s.identityNumber.trim() || null } : {}),
     ...(s.accessCode ? { access_code: s.accessCode } : {}),
   })),
   fields: toRows(d.boxes),
+  ...(d.payment ? { payment_amount: d.payment.amount.trim() || null, payment_role: d.payment.role || null, spay_account: d.payment.account || null } : {}),
 });
 
 /** Whether there is anything to save. */
@@ -75,6 +91,7 @@ export const changed = (a: Draft, b: Draft) =>
   a.message.trim() !== b.message.trim() ||
   a.signing_mode !== b.signing_mode ||
   a.expires_on !== b.expires_on ||
+  JSON.stringify(a.payment ?? null) !== JSON.stringify(b.payment ?? null) ||
   JSON.stringify(a.signers.map(({ key: _k, hasCode: _h, ...s }) => s)) !== JSON.stringify(b.signers.map(({ key: _k, hasCode: _h, ...s }) => s)) ||
   !sameBoxes(a.boxes, b.boxes);
 
@@ -218,8 +235,17 @@ export function sizeText(bytes: number): string {
 }
 
 /** Why a file cannot be sent, before it goes anywhere. */
+/** Office files the server makes a PDF of before the request is sent. */
+export const OFFICE = ["doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"];
+
+/** What the file pickers offer: PDFs and the Office files above. */
+export const ACCEPT = ["application/pdf", ".pdf", ...OFFICE.map((e) => `.${e}`)].join(",");
+
+/** Whether a file's name is an Office file's (the server also checks its bytes). */
+export const isOffice = (name: string) => OFFICE.includes(name.toLowerCase().split(".").pop() ?? "");
+
 export function refusal(f: { name: string; type: string; size: number }): string | null {
-  if (!/\.pdf$/i.test(f.name) && f.type !== "application/pdf") return tr("Only PDF files can be signed here.");
+  if (!/\.pdf$/i.test(f.name) && f.type !== "application/pdf" && !isOffice(f.name)) return tr("Only PDF, Word, Excel and PowerPoint files can be signed here.");
   if (f.size > MAX_MB * 1024 * 1024) return tr("That file is larger than {MAX_MB} MB.", { MAX_MB });
   if (f.size === 0) return tr("That file is empty.");
   return null;

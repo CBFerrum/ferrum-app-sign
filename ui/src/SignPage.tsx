@@ -33,6 +33,7 @@ import {
   problemsOf,
   progress,
   type Reached,
+  sendBack,
   sentence,
   signBody,
   type SigningField,
@@ -77,9 +78,18 @@ export function SigningPage() {
   // Framed on a site the workspace allowed (`?embed=1`): tell the site when the signer is done, whichever way. The page
   // says nothing else; the app that opened it learns the outcome from Sign's events.
   const embedded = useMemo(() => new URLSearchParams(window.location.search).get("embed") === "1", []);
+  // Not framed, the app that opened the page may have named where the signer goes back to when they are done.
+  const returnUrl = useRef<string | null>(null);
   useEffect(() => {
-    if (!embedded || (phase.kind !== "signed" && phase.kind !== "declined")) return;
-    (window as { ferrum?: { embedDone?: () => void } }).ferrum?.embedDone?.();
+    if (phase.kind === "ready") returnUrl.current = phase.view.return_url ?? null;
+  }, [phase]);
+  useEffect(() => {
+    if (phase.kind !== "signed" && phase.kind !== "declined") return;
+    if (embedded) {
+      (window as { ferrum?: { embedDone?: () => void } }).ferrum?.embedDone?.();
+      return;
+    }
+    return sendBack(returnUrl.current, embedded, (url) => window.location.assign(url));
   }, [embedded, phase.kind]);
 
   // No session goes along: the link is the signer's whole credential.
@@ -383,6 +393,56 @@ export function Ready({
       setBusy(false);
     }
   };
+  // A payment collected at signing: the signer who pays authorises it first (the server refuses their signature before).
+  const payment = view.payment ?? null;
+  const mustPay = !!payment?.mine && payment.status !== "Authorized";
+  const [payError, setPayError] = useState<string | null>(null);
+  const startPay = async () => {
+    setBusy(true);
+    setPayError(null);
+    // The payment page opens beside this one (opened now, while the press still counts as the signer's): this page keeps
+    // its link to itself and reads its own state until the payment is confirmed.
+    const tab = window.open("about:blank", "_blank");
+    if (tab) tab.opener = null;
+    try {
+      const r = await call("/payment", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const body = await r.json().catch(() => null);
+      if (r.ok && typeof body?.pay_url === "string") {
+        if (tab) tab.location.href = body.pay_url;
+        else window.open(body.pay_url, "_blank", "noopener");
+        const v = await call("");
+        return onChange(classify(v.status, await v.json().catch(() => null), hasCode));
+      }
+      tab?.close();
+      if (r.status === 404 || r.status === 410) return onChange(classify(r.status, body, hasCode));
+      setPayError(sentence(body?.message ?? "") || tr("Something went wrong ({status}).", { status: r.status }));
+    } catch {
+      tab?.close();
+      setPayError(offline());
+    } finally {
+      setBusy(false);
+    }
+  };
+  // While the payment page is open beside it: the page reads the request every 3 s (at most 30 minutes) until the payment
+  // is confirmed.
+  useEffect(() => {
+    if (!payment?.mine || payment.status !== "Awaiting") return;
+    let left = 600;
+    const timer = setInterval(async () => {
+      if (--left < 0) return clearInterval(timer);
+      try {
+        const r = await call("");
+        const body = await r.json().catch(() => null);
+        if (body?.payment?.status !== "Awaiting") {
+          clearInterval(timer);
+          onChange(classify(r.status, body, hasCode));
+        }
+      } catch {
+        // Offline for a moment: the next read tries again.
+      }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [payment?.mine, payment?.status, call, onChange, hasCode]);
   const done = progress(tasks, entry);
   const everything = complete(tasks, entry);
   const touched = !!entry.signature || !!entry.initials || Object.keys(entry.values).length > 0;
@@ -686,12 +746,33 @@ export function Ready({
               {providerError && <Alert tone="error">{isolate(providerError)}</Alert>}
             </div>
           )}
-          <div className="sg-primary">
-            <Button variant="primary" onClick={primary}>
-              {isolate(label)}
-            </Button>
-            {!everything && target === null && <p className="faint">{tr("Nothing required is left.")}</p>}
-          </div>
+          {mustPay && payment && (
+            <div className="sg-provider" aria-live="polite">
+              {payment.status === "Awaiting" ? (
+                <p role="status">
+                  <Spinner /> {tr("Your payment is being confirmed…")}
+                </p>
+              ) : (
+                <p>
+                  {payment.status === "Lapsed"
+                    ? tr("The payment was not completed. Pay again to sign.")
+                    : tr("Pay {amount} {currency} to sign", { amount: payment.amount, currency: payment.currency ?? "" })}
+                </p>
+              )}
+              {payError && <Alert tone="error">{isolate(payError)}</Alert>}
+              <Button variant="primary" onClick={() => void startPay()} disabled={busy}>
+                {busy ? <Spinner /> : null} {tr("Pay to sign")}
+              </Button>
+            </div>
+          )}
+          {!mustPay && (
+            <div className="sg-primary">
+              <Button variant="primary" onClick={primary}>
+                {isolate(label)}
+              </Button>
+              {!everything && target === null && <p className="faint">{tr("Nothing required is left.")}</p>}
+            </div>
+          )}
           <p className="faint" style={{ fontSize: "var(--text-xs)" }}>
             {tr("This link is yours alone: signing with it is recorded as you. Please don't forward it.")}
           </p>

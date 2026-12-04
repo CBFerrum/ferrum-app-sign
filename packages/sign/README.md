@@ -41,7 +41,7 @@ Administrators can do everything. Signers need no account.
 | `seal` | `Workspace Key` | `Workspace Key`: every finished document carries the workspace's digital seal; `None`: no seal |
 | `seal_certificate` | made with the first seal | read-only PEM: the seal's certificate, then its chain. A self-signed P-256 certificate (ten years) is made at the first seal |
 | `seal_key` | made with the first seal | secret (vault, never shown): the seal's private key, PKCS#8 on P-256 or P-384 |
-| `timestamp_connection` | empty | the name of a time-stamping authority's connection (a copy of the `sign_timestamp` template): every seal then carries its RFC 3161 stamp. If the authority stays out of reach, the seal is made without a stamp a day after the last signature |
+| `timestamp_connection` | empty | the name of a time-stamping authority's connection (a copy of the `sign_timestamp` template): every seal then carries its RFC 3161 stamp. The authority is always asked; only when it cannot be reached and a day has passed since the last signature is the seal made without a stamp, and the certificate and the Completed event say so |
 | `bulk_per_day` | 2000 (1–100000) | requests bulk sends may make in any 24 hours |
 | `brand` | empty | the Brand signers see on the signing page |
 | `consent_text` | empty | what signers agree to, in the workspace's own words (empty: Sign's sentence in the signer's language); printed on the certificate |
@@ -81,6 +81,8 @@ Actions on Sign Settings (Sign Manager):
 | `working_document`, `working_sha256` | read-only, hidden: Advanced and Qualified, the document with every digital signature so far |
 | `certificate_document`, `certificate_sha256` | read-only: Advanced and Qualified, the certificate of completion, a PDF of its own sealed by the workspace (the signed document's pages never change) |
 | `bulk_send` | read-only: the bulk send that made the request |
+| `converted_from`, `converting` | read-only: a Word, Excel or PowerPoint file given as a document (`doc`, `docx`, `odt`, `rtf`, `xls`, `xlsx`, `ods`, `ppt`, `pptx`, `odp`, by its name and its first bytes) is made a PDF by the server's PDF service at upkeep, outside any transaction; `converting` (hidden) while it waits (`send` is refused meanwhile), `converted_from` the Office file's name and SHA-256. A draft changed meanwhile keeps the person's file. With no PDF service the draft stays, is no longer sent by itself, and its sender is told why (and `sign.request_failed` is raised for one made to be sent) |
+| `payment_amount`, `payment_role`, `payment_status`, `payment_ref` | with Sign's Payments connector (`sign_payments`, its field `spay_account`: the payment account): the signer of `payment_role` authorises `payment_amount` before they sign; it is taken when everyone has signed, released when the request is declined, voided or expires. `payment_status` (read-only): `Awaiting`, `Authorized`, `Capturing`, `Captured`, `Capture Failed`, `Voiding`, `Voided`, `Lapsed` (the authorisation ended before signing: the payer pays again). `send` refuses an account that cannot hold a payment until captured; once sent, the payment's terms do not change |
 
 **Signer** (`SignRequestSigner`): `role` (required; unique in the request, case-insensitive),
 `name`, `email` (both required to send), `signing_order` (default 1: sequential requests go to
@@ -93,7 +95,11 @@ they signed or declined from), `user_agent`, `signature_image` / `signature_text
 `locked_until`, `submission_hash`. `verify_identity` (`As Request`, `None`, `Email Code`, `Text Code`, `Provider`), `delivery`
 (`Email`, `Link`, `In Person`), `attachments` (what they uploaded). With a provider: `assurance`, `provider_subject`,
 `provider_reference`, and for a digital signature `certificate_subject`, `certificate_issuer`, `certificate_serial`,
-`certificate_chain` (hidden), and while they approve it `pending_file`, `pending_digest`, `pending_until`, `pending_base` (hidden); `provider_nonce` (hidden).
+`certificate_chain` (hidden), and while they approve it `pending_file`, `pending_digest`, `pending_until`, `pending_base` (hidden); `provider_nonce` (hidden);
+`pending_made`, `pending_window` (hidden: five revisions prepared per signer in a quarter hour at most). `identity_number`:
+Advanced and Qualified, the identifier the signer's certificate carries as its subject's serial number (a certificate that
+names no e-mail address is matched by it). `return_url` (hidden): where their page sends them when they are done, given with
+the app's Signing Link.
 
 **Sign Field** (`SignField`, also used by templates): `role` (the signer who fills it),
 `field_type` — `Signature`, `Initials`, `Date Signed` (the signing date, workspace time), `Name`
@@ -102,8 +108,9 @@ choice), `Number` (`min_value`, `max_value`, `decimals`), `Attachment` (`accept`
 `label`, `page` (from 1), `x`, `y` (points — 1/72 inch —
 from the **top-left corner of the page as displayed**), `width`, `height` (≥ 4 points), `required`
 (default true), and read-only `value` (what was filled: the text, `Yes`/`No`, the date, the name,
-`Drawn signature` or the typed signature). A value is stamped as typed: characters the PDF's standard fonts cannot show
-print as `?` until Sign embeds a font (an open item); only the signer's own typed mark may arrive drawn by their browser. A field must name an existing role and lie inside its
+`Drawn signature` or the typed signature). A value is stamped as typed; one the PDF's standard fonts cannot show is printed by
+the server's PDF service as a one-line PDF the size of its box (`value_file`, hidden) and placed there, and is refused on a
+server with no PDF service; only the signer's own typed mark may arrive drawn by their browser. A field must name an existing role and lie inside its
 page: saving refuses anything else.
 
 Drafts can be edited and deleted. Once sent a request cannot change, except **corrections**: the
@@ -142,6 +149,7 @@ nobody but an administrator can delete them (the sender included).
 | `remind` | — | `{reminded: [...]}` as above, for everyone whose turn it is | not out for signature; expired; nobody waiting |
 | `resend` | `signer?`: row id, role or email | `{resent: [...]}`: the invitation again (the same link) | as `remind`; the named signer cannot sign now |
 | `void` | `reason?` (≤ 1000 characters) | `{status: "Voided"}`; with Mail, signers who had the link are told | not `Sent` / `In Progress` |
+| `signing_link` (hidden) | `signer` (row id, role or email), `minutes?` (1–60, default 15), `embed?`, `checked_identity?` (In Person), `return_url?` (since package 0.3.8: an https address on one of this workspace's own hosts; the signer's page sends them there after they sign or decline) | `{url, expires_at}` | not their turn; a mailed signer; `return_url` that is not https on this workspace's hosts ("the signer is sent back only to an https address of this workspace") |
 | `verify` | — | `{valid, status, original: {ok, sha256, expected}, sealed: {ok, sha256, expected, readable} \| null, audit_trail: {ok, events, head, problem}}` | — (a draft has nothing to verify) |
 
 `verify` re-reads the stored original and sealed PDFs and recomputes their SHA-256, checks the
@@ -185,6 +193,7 @@ their link: the others get **403**.
 | `POST /signing/{token}/decline` | `{reason}` (1–1000 characters) | `{status: "Declined", request_status: "Declined", replayed}`; the request ends for everyone and the sender is notified |
 | `POST /signing/{token}/attachments/{field}` | the file as the body (≤ 10 MB; `X-File-Name` names it) | `{field, name, size, file}`. Checked by its bytes against the field's kinds; at most three uploads per field; with a one-time code asked, only once it is confirmed |
 | `POST /signing/{token}/provider/start` | none | `{redirect, phase}`: the provider's address for the signer's next step (1: who they are; 2: approve the digital signature) |
+| `POST /signing/{token}/payment` | none | `{pay_url}`: the paying signer's payment page (Payments); a payment still payable is answered again. 503 when Payments cannot start one |
 | `GET /provider/return?state=&code=` | none | where the provider sends the signer back; then a redirect to their page with `provider=done`, `refused`, `expired` or `later` |
 | `POST /verify` | the PDF as the body (≤ 25 MB) | `{valid: true, sha256, request: {number, title, completed_at, signers: [{name, role, signed_at}]}}` when it is exactly a document sealed here whose stored copy still matches, else `{valid: false, sha256, message}` |
 

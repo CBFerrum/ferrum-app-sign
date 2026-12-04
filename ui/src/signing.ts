@@ -60,6 +60,18 @@ export interface SigningView {
   provider?: { name?: string | null; digital: boolean; level?: string | null; next: number } | null;
   /** The brand the signing page carries (`Kernel::public_brand`), when the workspace chose one. */
   brand?: { name?: string | null; logo?: string | null } | null;
+  /** Where the page sends the signer once they signed or declined: given by the app that opened the page. */
+  return_url?: string | null;
+  /** A payment collected at signing: how much, in what, where it stands, and whether this signer pays. */
+  payment?: { amount: string; currency?: string | null; status?: string | null; mine: boolean } | null;
+}
+
+/** After the page's own sign or decline: back to the address the app that opened it gave, once the done state has shown
+ * for `wait` ms. Not when the page is framed (the framing site hears its message). Answers how to cancel the wait. */
+export function sendBack(returnUrl: string | null | undefined, embedded: boolean, assign: (url: string) => void, wait = 1500): (() => void) | undefined {
+  if (!returnUrl || embedded) return undefined;
+  const timer = setTimeout(() => assign(returnUrl), wait);
+  return () => clearTimeout(timer);
 }
 
 // ───────────────────────── what a link answers ─────────────────────────

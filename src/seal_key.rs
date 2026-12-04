@@ -172,10 +172,22 @@ pub(crate) fn issue_for(
     email: Option<&str>,
     uses: &[&str],
 ) -> std::result::Result<Certificate, String> {
-    use x509_cert::ext::pkix::name::GeneralName;
-    use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
     let name = Name::from_str(&format!("CN={}", common_name.replace([',', '+', '=', '\\', '"', '<', '>', ';'], " ")))
         .map_err(|e| format!("the certificate's name: {e}"))?;
+    issue_as(key, name, issuer, ca, email, uses)
+}
+
+/// [`issue_for`] with the subject's whole name (for tests: a subject that carries a serial number).
+pub(crate) fn issue_as(
+    key: &Key,
+    name: Name,
+    issuer: Option<(&Key, &Certificate)>,
+    ca: bool,
+    email: Option<&str>,
+    uses: &[&str],
+) -> std::result::Result<Certificate, String> {
+    use x509_cert::ext::pkix::name::GeneralName;
+    use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
     let (signer, issuer_name) = match issuer {
         Some((k, c)) => (k, c.tbs_certificate.subject.clone()),
         None => (key, name.clone()),

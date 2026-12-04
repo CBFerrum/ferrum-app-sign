@@ -105,6 +105,29 @@ impl Outbox {
         email(k, ctx, tx, COMPLETED, request, signer, values, &[file], &[]).await
     }
 
+    /// Mails the request's sender that its payment was not collected (S11-G8), when an email can go out.
+    pub async fn payment_not_collected(&self, k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Result<()> {
+        if !self.mail {
+            return Ok(());
+        }
+        let Some((_, address)) = sender_of(tx, ctx.tenant, request).await? else { return Ok(()) };
+        let values = self.values(tx, ctx.tenant, request).await?;
+        let to = crate::request::obj(json!({"email": address}));
+        email(k, ctx, tx, PAYMENT_NOT_COLLECTED, request, &to, values, &[], &[]).await
+    }
+
+    /// Mails the signer who pays the page of a payment asked again after the signing (S11-G8); whether it was mailed.
+    pub async fn payment_request(&self, k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, payer: &Doc, url: &str) -> Result<bool> {
+        if !self.mail || s(payer, "email").is_none() {
+            return Ok(false);
+        }
+        let mut values = self.values(tx, ctx.tenant, request).await?;
+        values.insert("name".into(), json!(s(payer, "name").unwrap_or_default()));
+        values.insert("link".into(), json!(url));
+        email(k, ctx, tx, PAYMENT_REQUEST, request, payer, values, &[], &["link"]).await?;
+        Ok(true)
+    }
+
     /// What every message of a request reads besides the request: the organization and the sender.
     async fn values(&self, tx: &mut Tx, tenant: Uuid, request: &Doc) -> Result<Map<String, Value>> {
         let mut v = Map::new();
@@ -119,6 +142,8 @@ const INVITATION: &str = "sign.invitation";
 const REMINDER: &str = "sign.reminder";
 const VOIDED: &str = "sign.voided";
 const COMPLETED: &str = "sign.completed";
+const PAYMENT_NOT_COLLECTED: &str = "sign.payment_not_collected";
+const PAYMENT_REQUEST: &str = "sign.payment_request";
 
 /// `Asha Rao (asha@acme.test) of Acme Corp`; the template escapes it.
 async fn sender_line(tx: &mut Tx, tenant: Uuid, request: &Doc, settings: &Settings) -> Result<String> {

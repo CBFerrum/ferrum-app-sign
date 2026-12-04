@@ -77,6 +77,14 @@ export function RequestView({ request: r }: { request: SignRequest }) {
   };
   const remind = () => run("remind", async () => handBack(tr("Reminder sent"), (await act<{ reminded: LinkRow[] }>(r.id, "remind")).reminded));
   const again = (signer?: Signer) => run("resend", async () => handBack(tr("Link sent again"), (await act<{ resent: LinkRow[] }>(r.id, "resend", signer ? { signer: signer.id } : {})).resent));
+  // A payment not collected with the signing (the hold lapsed): asked of the payer once more, outside the signing.
+  const askPayment = () =>
+    run("ask_payment", async () => {
+      const a = await act<{ emailed: boolean; pay_url?: string | null }>(r.id, "ask_payment");
+      refresh(qc, r.id);
+      if (!a.emailed && a.pay_url) await copy(a.pay_url, "Payment page");
+      else toast(tr("Payment asked again"));
+    });
   const check = () => run("verify", async () => setVerify({ at: Date.now(), result: await act<Verify>(r.id, "verify") }));
   const get = (path: string | null | undefined, name: string) => run("download", () => download(path ?? "", name));
 
@@ -99,6 +107,11 @@ export function RequestView({ request: r }: { request: SignRequest }) {
         {r.status === "Completed" && r.sealed_document && (
           <Button variant="primary" loading={busy === "download"} onClick={() => void get(r.sealed_document, `${r.title} - signed.pdf`)}>
             <Download size={15} aria-hidden="true" /> {tr("Download the signed copy")}
+          </Button>
+        )}
+        {r.status === "Completed" && r.payment_status === "Not Collected" && (
+          <Button variant="default" loading={busy === "ask_payment"} onClick={() => void askPayment()}>
+            {tr("Ask for payment again")}
           </Button>
         )}
         <DropdownMenu>
@@ -167,6 +180,13 @@ export function RequestView({ request: r }: { request: SignRequest }) {
           <section className="sg-side-card" aria-labelledby="doc-head">
             <h3 id="doc-head">{tr("Document")}</h3>
             <p className="sg-wrap">{isolate(r.document_name ?? "")}</p>
+            {r.converted_from && <p className="faint sg-wrap">{tr("Made from {converted_from}", { converted_from: r.converted_from })}</p>}
+            {Number(r.payment_amount ?? 0) > 0 && (
+              <p className="sg-wrap">
+                <span className="faint">{tr("Payment")}</span> {isolate(String(r.payment_amount))} · {isolate(r.payment_role ?? "")} ·{" "}
+                {paymentWords(r)}
+              </p>
+            )}
             <div className="sg-fp">
               <span className="faint">{tr("Fingerprint (SHA-256)")}</span>
               <span className="mono" title={r.document_sha256 ?? ""}>
@@ -572,4 +592,35 @@ export function HostDialog({ request: r, signer, onClose }: { request: SignReque
       </form>
     </Dialog>
   );
+}
+
+/** Where a payment collected at signing stands, in words. */
+function paymentWords(r: SignRequest): string {
+  const payer = (r.signers ?? []).find((s) => (s.role ?? "").trim().toLowerCase() === (r.payment_role ?? "").trim().toLowerCase());
+  const name = payer?.name || r.payment_role || "";
+  switch (r.payment_status) {
+    case "Awaiting":
+      return tr("Waiting for {name} to pay", { name });
+    case "Authorized":
+      return tr("Authorised, taken when everyone has signed");
+    case "Capturing":
+      return tr("Being taken");
+    case "Captured":
+      return tr("Taken");
+    case "Capture Failed":
+      return tr("Could not be taken");
+    case "Voiding":
+    case "Voided":
+      return tr("Released");
+    case "Lapsed":
+      return tr("Lapsed: {name} must pay again", { name });
+    case "Not Collected":
+      return tr("Not collected: the hold lapsed");
+    case "Refunded":
+      return tr("Given back");
+    case "Disputed":
+      return tr("Disputed by the payer");
+    default:
+      return tr("Asked when the request is sent");
+  }
 }

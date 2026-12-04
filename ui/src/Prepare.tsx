@@ -8,12 +8,13 @@ import { type CSSProperties, useCallback, useEffect, useRef, useState } from "re
 import { Link, Navigate, useNavigate, useParams } from "react-router";
 import { ArrowDown, ArrowUp, Check, Info, Plus, Send, Trash } from "lucide-react";
 import { api, ApiError, docPath, download, errorMessage, type FieldError, todayIso, t, isolate } from "@ferrum/client";
-import { Alert, Badge, Button, confirmDialog, Field, FormSkeleton, StatePanel, toast, useLiveEntity, useShellTitle, useUnsavedGuard, placed } from "@ferrum/kit";
+import { LinkInput } from "@ferrum/records";
+import { Alert, Badge, Button, confirmDialog, Field, FormSkeleton, Spinner, StatePanel, toast, useLiveEntity, useShellTitle, useUnsavedGuard, placed } from "@ferrum/kit";
 import { refresh, requestQuery, sendRequest } from "./data";
 import { type Boxes, Editor, useBoxes } from "./Editor";
 import { pageSizes, type SignRequest } from "./model";
 import { colourOf } from "./placement";
-import { addSigner, bodyOf, boxCounts, changed, type Draft, draftOf, editSigner, looksLikeEmail, moveSigner, type Problem, removeSigner, sendProblems, type SignerDraft, turns } from "./send";
+import { addSigner, bodyOf, boxCounts, changed, type Draft, draftOf, editSigner, isOffice, looksLikeEmail, moveSigner, type Problem, removeSigner, sendProblems, type SignerDraft, turns } from "./send";
 import { short } from "./track";
 
 type StepId = "signers" | "fields" | "review";
@@ -31,8 +32,38 @@ export function PrepareRoute() {
   if (!q.data) return <FormSkeleton fields={5} />;
   // Only a draft can be prepared: a sent request is followed, not edited.
   if (q.data.status !== "Draft") return <Navigate to={`/request/${id}`} replace />;
+  // An Office file is made a PDF by the server first: wait for it (or say it could not be).
+  if (q.data.converting) return <Converting refetch={() => void q.refetch()} />;
+  if (!q.data.page_count && isOffice(q.data.document_name ?? "")) {
+    return (
+      <div className="sg-app">
+        <Alert tone="error">
+          {t("{name} could not be made a PDF. Office files need the PDF service on this server; your notifications say why.", { name: q.data.document_name ?? "" })}
+        </Alert>
+      </div>
+    );
+  }
   const at = STEPS.some((s) => s.id === step) ? (step as StepId) : "signers";
   return <Prepare key={id} request={q.data} step={at} />;
+}
+
+/** While the server makes a PDF of an Office file: the request is read again every 3 s, for at most 2 minutes. */
+function Converting({ refetch }: { refetch: () => void }) {
+  const [waited, setWaited] = useState(0);
+  useEffect(() => {
+    if (waited >= 40) return;
+    const timer = setTimeout(() => {
+      refetch();
+      setWaited((n) => n + 1);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [waited, refetch]);
+  return (
+    <div className="sg-app sg-notice" role="status">
+      <Spinner />
+      <p className="muted">{waited >= 40 ? t("Still working: this page can be closed, you will be told") : t("Making a PDF of your document…")}</p>
+    </div>
+  );
 }
 
 function Prepare({ request, step }: { request: SignRequest; step: StepId }) {
@@ -203,7 +234,9 @@ function Prepare({ request, step }: { request: SignRequest; step: StepId }) {
       )}
       {error && <Alert tone="error">{isolate(error)}</Alert>}
 
-      {step === "signers" && <SignersStep draft={draft} apply={apply} rows={rows} problems={problems} />}
+      {step === "signers" && (
+        <SignersStep draft={draft} apply={apply} rows={rows} problems={problems} digital={request.signature_level === "Advanced" || request.signature_level === "Qualified"} />
+      )}
       {step === "fields" && docs.length > 1 && (
         <div role="tablist" aria-label={t("Documents")} className="row" style={{ marginBottom: 8 }}>
           {docs.map((d) => (
@@ -252,8 +285,22 @@ function Prepare({ request, step }: { request: SignRequest; step: StepId }) {
 // ───────────────────────── who signs ─────────────────────────
 
 const rowMessage = (rows: FieldError[], table: string, i: number, field: string) => rows.find((r) => r.row?.[0] === table && r.row[1] === i && r.field === field)?.message;
+const fieldMessage = (rows: FieldError[], field: string) => rows.find((r) => !r.row && r.field === field)?.message;
 
-export function SignersStep({ draft, apply, rows, problems }: { draft: Draft; apply: (c: (d: Draft) => Draft) => void; rows: FieldError[]; problems: Problem[] }) {
+export function SignersStep({
+  draft,
+  apply,
+  rows,
+  problems,
+  digital = false,
+}: {
+  draft: Draft;
+  apply: (c: (d: Draft) => Draft) => void;
+  rows: FieldError[];
+  problems: Problem[];
+  /** Advanced or Qualified: each signer may carry the identity number on their certificate. */
+  digital?: boolean;
+}) {
   const inTurn = draft.signing_mode === "Sequential";
   const remove = async (s: SignerDraft) => {
     const boxes = draft.boxes.filter((b) => b.role.trim().toLowerCase() === s.role.trim().toLowerCase()).length;
@@ -331,6 +378,16 @@ export function SignersStep({ draft, apply, rows, problems }: { draft: Draft; ap
                 >
                   <input id={`s-code-${i}`} className="input" value={s.accessCode} autoComplete="off" minLength={4} maxLength={64} onChange={(e) => apply((d) => editSigner(d, s.key, { accessCode: e.target.value }))} />
                 </Field>
+                {digital && (
+                  <Field
+                    label={t("Identity number on their certificate (optional)")}
+                    htmlFor={`s-idno-${i}`}
+                    hint={t("For signers whose certificate names no e-mail address")}
+                    error={rowMessage(rows, "signers", i, "identity_number")}
+                  >
+                    <input id={`s-idno-${i}`} className="input" value={s.identityNumber ?? ""} maxLength={64} autoComplete="off" onChange={(e) => apply((d) => editSigner(d, s.key, { identityNumber: e.target.value }))} />
+                  </Field>
+                )}
                 {s.delivery !== "Link" && (
                   <Field label={t("How they sign")} htmlFor={`s-delivery-${i}`} hint={s.delivery === "In Person" ? t("You open their page here when they are with you, after checking who they are.") : t("Their link is emailed to them.")}>
                     <select id={`s-delivery-${i}`} className="input" value={s.delivery} onChange={(e) => apply((d) => editSigner(d, s.key, { delivery: e.target.value as "Email" | "In Person" }))}>
@@ -355,6 +412,52 @@ export function SignersStep({ draft, apply, rows, problems }: { draft: Draft; ap
             <Plus size={15} aria-hidden="true" /> {t("Add a signer")}
           </Button>
         </div>
+        {draft.payment && (
+          <section className="stack" aria-labelledby="pay-head">
+            <h3 id="pay-head" className="sg-h2">
+              {t("Collect a payment")}
+            </h3>
+            <p className="faint" style={{ fontSize: "var(--text-xs)" }}>
+              {t("The signer who pays authorises it before they sign; it is taken when everyone has signed, and released if the request ends otherwise.")}
+            </p>
+            <div className="form-grid" style={{ "--cols": 3 } as CSSProperties}>
+              <Field label={t("Amount")} htmlFor="p-amount" error={fieldMessage(rows, "payment_amount")}>
+                <input
+                  id="p-amount"
+                  className="input num"
+                  inputMode="decimal"
+                  value={draft.payment.amount}
+                  onChange={(e) => apply((d) => ({ ...d, payment: { ...(d.payment as NonNullable<Draft["payment"]>), amount: e.target.value } }))}
+                />
+              </Field>
+              <Field label={t("Who pays")} htmlFor="p-role" error={fieldMessage(rows, "payment_role")}>
+                <select
+                  id="p-role"
+                  className="input"
+                  value={draft.payment.role}
+                  onChange={(e) => apply((d) => ({ ...d, payment: { ...(d.payment as NonNullable<Draft["payment"]>), role: e.target.value } }))}
+                >
+                  <option value="">{t("Nobody")}</option>
+                  {draft.signers
+                    .filter((s) => s.role.trim())
+                    .map((s) => (
+                      <option key={s.key} value={s.role.trim()}>
+                        {s.role.trim()}
+                      </option>
+                    ))}
+                </select>
+              </Field>
+              <Field label={t("Payment account")} htmlFor="p-account" error={fieldMessage(rows, "spay_account")}>
+                <LinkInput
+                  to="PaymentAccount"
+                  id="p-account"
+                  value={draft.payment.account}
+                  onChange={(v) => apply((d) => ({ ...d, payment: { ...(d.payment as NonNullable<Draft["payment"]>), account: v ?? "" } }))}
+                />
+              </Field>
+            </div>
+          </section>
+        )}
       </section>
 
       <section className="stack" aria-labelledby="about-head">

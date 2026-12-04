@@ -80,6 +80,7 @@
     - {name: decimals, type: int, min: 0, max: 6, description: "Number: places after the point allowed (default 0)"}
     - {name: accept, type: data, max_length: 100, description: "Attachment: the kinds of file allowed, any of pdf, png, jpg separated by commas (default all three); at most 10 MB"}
     - {name: value, type: text, read_only: true, no_copy: true, description: "What the signer entered (name, date, text, Yes/No, a choice, a number, an attachment's file; signatures are kept on the signer)"}
+    - {name: value_file, type: data, max_length: 40, read_only: true, hidden: true, no_copy: true, description: "A one-line PDF of the value, made by the server's PDF service when the document's standard fonts cannot show it"}
 
 - name: SignDocument
   label: Sign Document
@@ -88,6 +89,7 @@
     - {name: document, type: attach, required: true, description: "A PDF to sign in the same request: upload it with POST /api/files and set its /files/<id> path"}
     - {name: document_name, type: data, read_only: true, no_copy: true}
     - {name: document_sha256, type: data, label: Document SHA-256, read_only: true, no_copy: true}
+    - {name: converted_from, type: data, max_length: 255, read_only: true, no_copy: true, description: "The Office file this document was made from, and its SHA-256"}
     - {name: page_count, type: int, read_only: true, no_copy: true}
     - {name: page_sizes, type: json, read_only: true, hidden: true, no_copy: true, description: "[[width, height], ...] of each page as displayed, in points"}
     - {name: sealed_document, type: attach, read_only: true, no_copy: true, description: "This document signed (no certificate pages: the certificate is on the main document)"}
@@ -151,12 +153,14 @@
     - {name: action, type: select, options: [Sign, Receive a Copy], default: Sign, in_list: true, description: "A recipient who receives a copy signs nothing and gets the signed PDF when everyone has signed"}
     - {name: signing_group, type: data, max_length: 60, description: "Signers with the same group: any one of them signs for all of them"}
     - {name: phone, type: phone, description: "For a code sent by text message"}
+    - {name: identity_number, type: data, max_length: 64, description: "Advanced and Qualified: the identifier the signer's certificate carries as its subject's serial number (for example PNOEE-38001085718). When set, a certificate with this number is the signer's, whatever address it names"}
     - {name: verify_identity, type: select, options: [As Request, None, Email Code, Text Code, Provider], default: As Request,
        description: "Before signing, the signer confirms a one-time code sent to their e-mail address or phone, or signs in with the request's identity provider (As Request: the request's setting)"}
     - {name: access_code, type: data, max_length: 64, description: "Optional code the signer must also enter (tell them separately); kept only as a hash"}
     - {name: delivery, type: select, options: [Email, Link, In Person], default: Email, in_list: true,
        description: "Email: their link is mailed. Link: nothing is mailed; the app that asked opens the signing page for them with a link that lasts minutes (Signing Link). In Person: a person signed in at the screen hosts it on their device, saying they checked who signs"}
     - {name: hosted_by, type: email, read_only: true, no_copy: true, description: "In Person: who hosted the signing on their device"}
+    - {name: return_url, type: data, max_length: 2000, read_only: true, hidden: true, no_copy: true}
     - {name: access_code_hash, type: data, read_only: true, hidden: true, no_copy: true}
     - {name: status, type: select, options: [Waiting, Sent, Viewed, Signed, Declined, Not Needed], default: Waiting, read_only: true, no_copy: true, in_list: true}
     - {name: identity_verified_at, type: datetime, read_only: true, no_copy: true}
@@ -191,6 +195,8 @@
     - {name: pending_digest, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true}
     - {name: pending_until, type: datetime, read_only: true, hidden: true, no_copy: true}
     - {name: pending_base, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true, description: "SHA-256 of the working document the prepared revision was made from"}
+    - {name: pending_made, type: int, read_only: true, hidden: true, no_copy: true, description: "Revisions prepared for this signer in the current quarter hour"}
+    - {name: pending_window, type: datetime, read_only: true, hidden: true, no_copy: true}
     - {name: provider_nonce, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true, description: "Bound into the provider step's state; changed when the signer is reassigned, so a step under way no longer counts"}
 
 - name: SignRequest
@@ -201,14 +207,17 @@
   numbering: {template: "SIGN-{YYYY}-{seq:5}"}
   search_fields: [document_name, reference_id]
   description: "A PDF sent to one or more signers, in order or in parallel. Each signer gets a secure link; when the last one signs, the values are stamped onto the PDF, an audit certificate page is appended and the sealed PDF is kept with its SHA-256."
-  agent: {money: false, decides: [verify_identity, allow_reassign, signature_level, signing_provider, identity_provider], sends: false, external: [create, update]}
+  agent: {money: false, decides: [verify_identity, allow_reassign, signature_level, signing_provider, identity_provider, payment_amount, payment_role], sends: false, external: [create, update]}
   fields:
     - {name: title, type: data, required: true, max_length: 200, in_list: true}
     - {name: status, type: select, options: [Draft, Sent, In Progress, Completed, Declined, Expired, Voided], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
     - {name: message, type: text, max_length: 5000, description: "Shown to signers in the email and on the signing page"}
-    - {name: document, type: attach, required: true, description: "The PDF to sign: upload it with POST /api/files and set its /files/<id> path"}
+    - {name: document, type: attach, required: true, description: "The PDF to sign (or a Word, Excel or PowerPoint file, made a PDF before it is sent): upload it with POST /api/files and set its /files/<id> path"}
     - {name: document_name, type: data, read_only: true, no_copy: true}
     - {name: document_sha256, type: data, label: Document SHA-256, read_only: true, no_copy: true}
+    - {name: converted_from, type: data, max_length: 255, read_only: true, no_copy: true, description: "The Office file this document was made from, and its SHA-256"}
+    - {name: converting, type: check, read_only: true, hidden: true, no_copy: true, description: "An Office file among its documents waits to be made a PDF"}
+    - {name: convert_tries, type: int, read_only: true, hidden: true, no_copy: true, description: "Runs whose making of a PDF failed for a passing reason; after five the draft says why"}
     - {name: page_count, type: int, read_only: true, no_copy: true}
     - {name: page_sizes, type: json, read_only: true, hidden: true, no_copy: true, description: "[[width, height], ...] of each page as displayed, in points"}
     - {name: signing_mode, type: select, options: [Sequential, Parallel], default: Sequential, required: true, in_filter: true}
@@ -229,6 +238,11 @@
     - {name: source_sha256, type: data, label: Source SHA-256, max_length: 64, no_copy: true, description: "The SHA-256 the document was generated with: it is sent only if the file is that one"}
     - {name: signature_page, type: int, read_only: true, no_copy: true, description: "The page Sign added for the signatures, when it added one"}
     - {name: expires_on, type: date, in_list: true, description: "Last day to sign, in the workspace's time zone; empty = Sign Settings' link expiry after sending"}
+    - {name: payment_amount, type: decimal, min: "0", description: "Collected from the paying signer: authorised before they sign, taken when everyone has signed (needs the Payments app)"}
+    - {name: payment_role, type: data, max_length: 60, description: "The signer role that pays"}
+    - {name: payment_status, type: select, options: [Awaiting, Authorized, Capturing, Captured, Capture Failed, Voiding, Voided, Lapsed, Not Collected, Refunded, Disputed], read_only: true, no_copy: true, in_filter: true}
+    - {name: payment_ref, type: data, max_length: 36, read_only: true, no_copy: true, description: "The payment (Payments)"}
+    - {name: payment_attempt, type: int, default: 0, read_only: true, hidden: true, no_copy: true}
     - {name: expires_at, type: datetime, read_only: true, no_copy: true, description: "The moment signing links stop working (the end of the expiry day)"}
     - {name: reference_entity, type: data, max_length: 64, in_filter: true, description: "The record this request is about, e.g. Quotation"}
     - {name: reference_id, type: data, max_length: 36, in_filter: true}
@@ -299,12 +313,23 @@
         - {name: minutes, type: int, label: Minutes, description: "How long the link opens their page: 1 to 60 (default 15), never past the request's expiry"}
         - {name: embed, type: check, label: In a Frame, description: "The page is shown framed on a site the workspace allows (Sign Settings, Allow Embedding)"}
         - {name: checked_identity, type: check, label: I Checked Who Is Signing, description: "In Person: the host confirms they checked the signer is who the request names"}
+        - {name: return_url, type: data, label: Return Address, description: "Where the signer's page sends them after they sign or decline: an https address on one of this workspace's own hosts"}
       contract:
         effect: transactional_action
         retention_days: 1
         returns: {type: object, properties: {url: {type: string}, expires_at: {type: string}}}
         completion: "The URL opens that signer's signing page until expires_at or until they act; Link Issued is in the trail. In Person: only a person at the screen hosts, and is named on the signer and the certificate"
         agent: {money: false, destructive: false, decides: true}
+    - name: ask_payment
+      label: Ask for Payment Again
+      permission: write
+      condition: "doc.status == 'Completed' && doc.payment_status == 'Not Collected'"
+      confirm: "The signer who pays is asked for the payment once more, outside the signing. Continue?"
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {payment_status: {type: string}, emailed: {type: boolean}, pay_url: {type: string}}}
+        completion: "One new payment of the request's amount through its account is asked of the signer who pays (mailed to them, else answered here); it is taken when they pay"
+        agent: {money: true, destructive: false, decides: false}
     - name: verify
       label: Verify Integrity
       permission: read
@@ -319,6 +344,7 @@
     - {label: Request, fields: [title, status, signing_mode, expires_on, message]}
     - {label: Signers' Identity and Reminders, collapsible: true, fields: [verify_identity, identity_provider, allow_reassign, reminder_every_days, max_reminders]}
     - {label: Digital Signature, collapsible: true, fields: [signature_level, signing_provider]}
+    - {label: Payment, collapsible: true, fields: [payment_amount, payment_role, payment_status, payment_ref]}
     - {label: Document, fields: [document, document_name, page_count, document_sha256]}
     - {label: Signers, fields: [signers]}
     - {label: Fields, fields: [fields]}
@@ -338,7 +364,7 @@
     - {name: request, type: link, to: SignRequest, required: true, on_delete: cascade, in_list: true, in_filter: true}
     - {name: seq, type: int, label: No., required: true, in_list: true}
     - {name: event, type: select, required: true, in_list: true, in_filter: true,
-       options: [Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned, Not Needed, Link Issued, Sealed, Seal Failed, Attachment Added, Provider Refused]}
+       options: [Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned, Not Needed, Link Issued, Sealed, Seal Failed, Attachment Added, Provider Refused, Payment Authorized, Payment Captured, Payment Failed, Payment Voided, Payment Asked]}
     - {name: occurred_at, type: datetime, label: Time, required: true, in_list: true}
     - {name: role, type: data, max_length: 60}
     - {name: signer_name, type: data, max_length: 140}
@@ -394,7 +420,7 @@
         effect: transactional_action
         returns: {type: object, properties: {status: {type: string, const: Sending}, rows: {type: integer}}}
         completion: "Sending has started: each recipient gets their own request within minutes, a few every minute"
-        agent: {money: false, destructive: false, decides: true}
+        agent: {money: false, destructive: false, decides: false, external: true}
     - name: stop
       label: Stop
       permission: write

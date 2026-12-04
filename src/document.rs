@@ -11,6 +11,19 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+/// Extensions of the Office files a request's document may be: made a PDF before it is sent (S11-G3-office).
+pub const OFFICE: [&str; 10] = ["doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"];
+
+/// Whether a file is an Office document: its name's extension is one of [`OFFICE`] and its bytes begin as one does (a ZIP,
+/// an OLE compound file, or `{\rtf` for rtf). A name alone is not enough.
+pub fn office(name: &str, data: &[u8]) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    OFFICE.contains(&ext.as_str())
+        && (data.starts_with(b"PK\x03\x04")
+            || data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+            || (ext == "rtf" && data.starts_with(b"{\\rtf")))
+}
+
 /// The file id in a `/files/<id>` path.
 pub fn file_id(path: &str) -> Option<Uuid> {
     path.trim().strip_prefix("/files/")?.parse().ok()
@@ -58,7 +71,8 @@ pub async fn freeze(tx: &mut Tx, tenant: Uuid, file: Uuid, event: Uuid) -> Resul
 /// When `document` changed: checks it is a PDF the caller may use (their own upload, or a file
 /// of a record they can read), records its name, SHA-256 and page sizes, and makes the file the
 /// record's own — the caller's unattached upload is attached, anything else is copied. Then the same for each of the
-/// request's more documents.
+/// request's more documents. A request's Office file is taken as it is and the request marked `converting` (upkeep makes
+/// it a PDF).
 pub async fn derive(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
     let record = doc_id(doc)?;
     let stored: Option<Option<String>> =
@@ -67,13 +81,17 @@ pub async fn derive(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
             .bind(record)
             .fetch_optional(&mut **hc.tx)
             .await?;
-    derive_file(hc, doc, record, stored.flatten(), "document").await?;
+    let mut converting = derive_file(hc, doc, record, stored.flatten(), "document").await?;
+    let request = hc.entity.def.name == "SignRequest";
     // More documents: each row the same way (a row already saved with the same file keeps what was derived).
     let mut more = rows(doc, "more_documents");
     if more.len() > 19 {
         return Err(Error::field("more_documents", "a request has at most 20 documents"));
     }
     if more.is_empty() {
+        if request {
+            doc.insert("converting".into(), json!(converting));
+        }
         return Ok(());
     }
     let table = crate::child_table(hc.ctx, "SignRequest", "more_documents")?;
@@ -89,21 +107,25 @@ pub async fn derive(hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
             }
             None => None,
         };
-        derive_file(hc, row, record, stored.flatten(), "document").await.map_err(|e| match e {
+        converting |= derive_file(hc, row, record, stored.flatten(), "document").await.map_err(|e| match e {
             Error::Validation(v) => Error::Validation(v.into_iter().map(|f| f.in_row("more_documents", i)).collect()),
             other => other,
         })?;
     }
     doc.insert("more_documents".into(), Value::Array(more.into_iter().map(Value::Object).collect()));
+    if request {
+        doc.insert("converting".into(), json!(converting));
+    }
     Ok(())
 }
 
-/// One document's file (`doc["document"]`, in `record`'s name): checked and measured, as [`derive`] says.
-async fn derive_file(hc: &mut HookCtx<'_>, doc: &mut Doc, record: Uuid, stored: Option<String>, key: &str) -> Result<()> {
-    let Some(path) = s(doc, key).map(str::to_string) else { return Ok(()) };
+/// One document's file (`doc["document"]`, in `record`'s name): checked and measured, as [`derive`] says. `Ok(true)`: a
+/// request's Office file, kept as it is (nothing measured) until upkeep makes it a PDF.
+async fn derive_file(hc: &mut HookCtx<'_>, doc: &mut Doc, record: Uuid, stored: Option<String>, key: &str) -> Result<bool> {
+    let Some(path) = s(doc, key).map(str::to_string) else { return Ok(false) };
     let tenant = hc.ctx.tenant;
     if stored.as_deref() == Some(path.as_str()) && doc.get("page_count").is_some_and(|v| !v.is_null()) {
-        return Ok(());
+        return Ok(false);
     }
     let bad = |m: &str| Error::field(key, m);
     let unusable = || bad("the file does not exist or you may not use it");
@@ -124,6 +146,16 @@ async fn derive_file(hc: &mut HookCtx<'_>, doc: &mut Doc, record: Uuid, stored: 
         return Err(unusable());
     }
     let data = bytes(hc.kernel, tenant, file).await.map_err(|_| bad("the file cannot be read"))?;
+    // An Office file (by its name and its first bytes) of a request: kept, measured once it is a PDF.
+    if hc.entity.def.name == "SignRequest" && office(&row.name, &data) {
+        let owned = own(hc, &row, &data, record, "application/octet-stream").await?;
+        doc.insert(key.into(), json!(format!("/files/{owned}")));
+        doc.insert("document_name".into(), json!(crate::clean(&row.name, 200)));
+        for k in ["document_sha256", "page_count", "page_sizes"] {
+            doc.insert(k.into(), Value::Null);
+        }
+        return Ok(true);
+    }
     // Parsing untrusted PDFs is CPU work: keep it off the async workers, and a parser panic
     // becomes a refusal instead of a crash.
     let (data, pages) = tokio::task::spawn_blocking(move || {
@@ -133,16 +165,16 @@ async fn derive_file(hc: &mut HookCtx<'_>, doc: &mut Doc, record: Uuid, stored: 
     .await
     .map_err(|_| bad("the PDF cannot be read"))?;
     let pages = pages.map_err(|m| bad(&m))?;
-    let owned = own(hc, &row, &data, record).await?;
+    let owned = own(hc, &row, &data, record, "application/pdf").await?;
     doc.insert(key.into(), json!(format!("/files/{owned}")));
     doc.insert("document_name".into(), json!(crate::clean(&row.name, 200)));
     doc.insert("document_sha256".into(), json!(hex::encode(Sha256::digest(&data))));
     doc.insert("page_count".into(), json!(pages.len()));
     doc.insert("page_sizes".into(), json!(pages.iter().map(|p| [p.width, p.height]).collect::<Vec<_>>()));
-    Ok(())
+    Ok(false)
 }
 
-async fn own(hc: &mut HookCtx<'_>, row: &FileRow, data: &[u8], record: Uuid) -> Result<Uuid> {
+async fn own(hc: &mut HookCtx<'_>, row: &FileRow, data: &[u8], record: Uuid, content_type: &str) -> Result<Uuid> {
     let entity = hc.entity.def.name.clone();
     match (&row.entity, row.record) {
         (Some(e), Some(r)) if *e == entity && r == record => Ok(row.id),
@@ -151,7 +183,7 @@ async fn own(hc: &mut HookCtx<'_>, row: &FileRow, data: &[u8], record: Uuid) -> 
             Ok(row.id)
         }
         _ => {
-            let stored = hc.kernel.store_file(hc.ctx, None, &row.name, "application/pdf", data).await?;
+            let stored = hc.kernel.store_file(hc.ctx, None, &row.name, content_type, data).await?;
             let copy = stored.get("id").and_then(|v| v.as_str()).and_then(|v| v.parse().ok()).ok_or_else(|| Error::internal("stored file without id"))?;
             attach(hc.tx, hc.ctx.tenant, copy, &entity, record).await?;
             Ok(copy)

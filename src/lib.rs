@@ -19,6 +19,7 @@ mod event;
 mod keys;
 mod notice;
 mod pades;
+mod payments;
 mod pdf;
 mod provider;
 mod reports;
@@ -47,6 +48,10 @@ include!(concat!(env!("OUT_DIR"), "/ui.rs"));
 /// This app's manifest (`app.yaml`).
 pub const MANIFEST: &str = include_str!("../app.yaml");
 
+/// The manifest of the connector app with Payments (`connectors/payments/app.yaml`): its package is `sign_payments`, its
+/// code this crate's (`payments.rs`). It ships with Sign.
+pub const PAYMENTS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/payments/app.yaml");
+
 /// This app's metadata packages, embedded at build time.
 pub fn packages() -> std::result::Result<Vec<ferrum_meta::Package>, ferrum_meta::MetaError> {
     ferrum_meta::catalog::load_embedded(EMBEDDED)
@@ -64,7 +69,12 @@ pub fn register(hooks: &mut HookRegistry) {
         .register("SignRequest", Arc::new(request::RequestHook))
         .register("SignBulkSend", Arc::new(bulk::BulkHook))
         .register("SignEvent", Arc::new(event::EventHook))
+        // Payments' events about payments at signing (the sink itself looks only where the connector is installed).
+        .add_event_sink(Arc::new(payments::PaymentEvents))
         .add_site("sign", site);
+    hooks.scoped(&[payments::PACKAGE.to_string()], |h| {
+        h.register("SignRequest", Arc::new(payments::PaymentHook));
+    });
 }
 
 /// The SHA-256 of the workspace's seal certificate, made if this is the first use; none when the workspace chose no seal.
@@ -109,6 +119,20 @@ pub fn made_signer(authority: &(String, String), name: &str, email: &str) -> (St
     let ca = x509_cert::Certificate::from_pem(authority.1.as_bytes()).expect("the authority's certificate");
     let key = seal_key::Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
     let cert = seal_key::issue(&key, name, Some((&ca_key, &ca)), false, Some(email)).expect("a certificate");
+    (key.pem().expect("a key"), cert.to_pem(x509_cert::der::pem::LineEnding::LF).expect("a certificate"))
+}
+
+/// A signer's key and certificate as [`made_signer`], with no e-mail address: the subject carries `number` as its serial
+/// number (OID 2.5.4.5), as a qualified certificate for a natural person does. For tests.
+#[doc(hidden)]
+pub fn made_numbered_signer(authority: &(String, String), name: &str, number: &str) -> (String, String) {
+    use std::str::FromStr;
+    use x509_cert::der::{DecodePem, EncodePem};
+    let ca_key = seal_key::Key::parse(&authority.0).expect("the authority's key");
+    let ca = x509_cert::Certificate::from_pem(authority.1.as_bytes()).expect("the authority's certificate");
+    let key = seal_key::Key::P256(p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng));
+    let subject = x509_cert::name::Name::from_str(&format!("CN={name},2.5.4.5={number}")).expect("a name");
+    let cert = seal_key::issue_as(&key, subject, Some((&ca_key, &ca)), false, None, &[]).expect("a certificate");
     (key.pem().expect("a key"), cert.to_pem(x509_cert::der::pem::LineEnding::LF).expect("a certificate"))
 }
 
@@ -226,7 +250,7 @@ mod tests {
     #[test]
     fn packages_are_valid() {
         let mut all = ferrum_domain::packages().expect("platform packages");
-        all.extend(super::packages().expect("app packages"));
+        all.extend(super::packages().expect("app packages").into_iter().filter(|p| p.name() != payments::PACKAGE));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
         let schema = ferrum_meta::effective::build(&catalog, &[PACKAGE.to_string()], &[], 1).unwrap_or_else(|e| panic!("{e}"));
         assert!(schema.warnings.is_empty(), "{:?}", schema.warnings);
@@ -238,12 +262,33 @@ mod tests {
         assert!(MANIFEST.contains("packages: [sign]"));
     }
 
+    /// S11-G8: Sign's Payments connector loads beside ERP and Payments, uses exactly Payments' five operations at the
+    /// versions it was built for, and its manifest names its package.
+    #[test]
+    fn the_payments_connector_is_valid() {
+        let mut all = ferrum_domain::packages().expect("platform packages");
+        all.extend(ferrum_app_erp::packages().expect("ERP's packages"));
+        all.extend(ferrum_app_payments::packages().expect("Payments' packages"));
+        all.extend(super::packages().expect("app packages"));
+        let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
+        let schema =
+            ferrum_meta::effective::build(&catalog, &[PACKAGE.into(), "payments".into(), payments::PACKAGE.into()], &[], 1).unwrap_or_else(|e| panic!("{e}"));
+        assert!(schema.entity("SignRequest").is_some_and(|e| e.def.fields.iter().any(|f| f.name == "spay_account")));
+        let uses: Vec<(&str, &str)> =
+            catalog.package(payments::PACKAGE).unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
+        assert_eq!(
+            uses,
+            [(payments::CREATE, "^0.1"), (payments::READ, "^0.1"), (payments::CAPTURE, "^0.1"), (payments::VOID, "^0.1"), (payments::ACCOUNT, "^0.1")]
+        );
+        assert!(super::PAYMENTS_CONNECTOR_MANIFEST.contains("packages: [sign_payments]"));
+    }
+
     /// One path for people and agents: every action a person can press says what it does, what it returns and what
     /// "done" means (Ferrum docs/guides/06, scripts/agent_parity.py).
     #[test]
     fn every_visible_action_has_a_full_contract() {
         let mut all = ferrum_domain::packages().expect("platform packages");
-        all.extend(super::packages().expect("app packages"));
+        all.extend(super::packages().expect("app packages").into_iter().filter(|p| p.name() != payments::PACKAGE));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
         let schema = ferrum_meta::effective::build(&catalog, &[PACKAGE.to_string()], &[], 1).unwrap_or_else(|e| panic!("{e}"));
         let mut seen = 0;
