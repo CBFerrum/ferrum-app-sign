@@ -4490,13 +4490,18 @@ async fn paying() {
     let refunds: i64 = t.scalar(&w.acme, "select count(*) from e_payment_refund where tenant_id = $1 and intent = $2", pi).await;
     assert_eq!(refunds, 0, "nothing a signer does refunds");
 
-    // review L-d: a refund after the capture shows on the request, never "taken".
-    t.k.run_action(&w.mira, "PaymentIntent", pi, "refund", json!({"reason": "Requested by Customer", "approve": true})).await.expect("a refund");
-    for _ in 0..3 {
-        t.jobs().await;
-        t.dispatch().await;
+    // review L-d: a refund after the capture shows on the request, never "taken". Payments' refund at the provider is its
+    // own suite's: here the payment reads refunded (as Payments records a succeeded refund) and its event reaches Sign.
+    t.sql(&w.acme, "update e_payment_intent set refunded_amount = captured_amount where tenant_id = $1 and id = $2", pi).await.unwrap();
+    {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let payload = json!({"refund": Uuid::now_v7().to_string(), "intent": pi.to_string(), "source_entity": "SignRequest", "source_id": r1.to_string(),
+            "amount": "500", "status": "Succeeded"});
+        ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, "payments.refund_succeeded", Some("PaymentRefund"), None, payload).await.unwrap();
+        tx.commit().await.unwrap();
     }
-    assert_eq!(t.payment_of(&w, r1).await.0, json!("Refunded"), "{:?}", t.k.get(&acme_admin(&w), "PaymentIntent", pi, false).await);
+    t.dispatch().await;
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Refunded"), "given back, not taken");
 
     // a_refused_capture_leaves_the_request_completed_and_says_so
     let (r2, pat2, oli2) = t.paid_request(&w, "Refused", "500.00", w.holding).await.expect("sent");
