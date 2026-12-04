@@ -294,7 +294,8 @@ async fn not_collected(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Res
     let n = int(request, "payment_attempt") + i64::from(s(request, "payment_status") == Some("Awaiting"));
     set(k, ctx, tx, rid, json!({"payment_status": "Not Collected", "payment_attempt": n})).await?;
     event::record(k, &sys(ctx), tx, request, Entry::new("Payment Failed", "system").details("Not collected: the hold lapsed")).await?;
-    let title = format!("The payment of {} was not collected: the hold lapsed. Ask for payment again from the request", s(request, "number").unwrap_or_default());
+    let title =
+        format!("The payment of {} was not collected: the hold lapsed. Ask for payment again from the request", s(request, "number").unwrap_or_default());
     notice::notify_sender(tx, ctx.tenant, request, &title, None).await?;
     Outbox::load(k, ctx, tx).await?.payment_not_collected(k, ctx, tx, request).await
 }
@@ -397,7 +398,12 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, topic: Option
         }
         // After the capture: money given back or disputed shows on the request, never "taken" (read from the payment).
         (was @ ("Captured" | "Refunded" | "Disputed"), _) => {
-            let amount = |f: &str| p.get(f).and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_f64().map(|x| x.to_string()))).and_then(|v| v.parse::<Decimal>().ok()).unwrap_or_default();
+            let amount = |f: &str| {
+                p.get(f)
+                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_f64().map(|x| x.to_string())))
+                    .and_then(|v| v.parse::<Decimal>().ok())
+                    .unwrap_or_default()
+            };
             let now = if amount("disputed_amount") > Decimal::ZERO {
                 "Disputed"
             } else if amount("refunded_amount") > Decimal::ZERO {
@@ -459,8 +465,8 @@ impl EventSink for PaymentEvents {
         let topic = ev.topic.strip_prefix("payments.").unwrap_or_default();
         let p = &ev.payload;
         // A refund's and a dispute's events carry no purpose: the payment's id below is what makes it this request's.
-        let ours = p.get("source_entity").and_then(Value::as_str) == Some("SignRequest")
-            && p.get("purpose").and_then(Value::as_str).is_none_or(|v| v == "signing");
+        let ours =
+            p.get("source_entity").and_then(Value::as_str) == Some("SignRequest") && p.get("purpose").and_then(Value::as_str).is_none_or(|v| v == "signing");
         if !ours || !TOPICS.contains(&topic) {
             return Ok(());
         }

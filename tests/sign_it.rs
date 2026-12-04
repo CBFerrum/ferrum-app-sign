@@ -4335,7 +4335,13 @@ async fn paying() {
     }
     // Whatever the payer posts, the payment is the maker's: the amount, the account, this request.
     let (_, first) = t
-        .json(&w.acme, "POST", &format!("/signing/{pat}/payment"), None, Some(json!({"amount": "1.00", "account": w.manual.to_string(), "id": Uuid::now_v7().to_string(), "refund": true})))
+        .json(
+            &w.acme,
+            "POST",
+            &format!("/signing/{pat}/payment"),
+            None,
+            Some(json!({"amount": "1.00", "account": w.manual.to_string(), "id": Uuid::now_v7().to_string(), "refund": true})),
+        )
         .await
         .expect("a payment page");
     assert_eq!(first.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["pay_url".to_string()]), "the answer is the page only: {first}");
@@ -4354,7 +4360,11 @@ async fn paying() {
         (json!("Manual"), json!("SignRequest"), json!("signing"), Some("500".to_string())),
         "{p:?}"
     );
-    assert_eq!((p["account"].clone(), p["source_id"].clone()), (json!(w.holding.to_string()), json!(r1.to_string())), "the maker's account, this request: {p:?}");
+    assert_eq!(
+        (p["account"].clone(), p["source_id"].clone()),
+        (json!(w.holding.to_string()), json!(r1.to_string())),
+        "the maker's account, this request: {p:?}"
+    );
     // The signer's page shows their own request's payment and nothing of the payment itself (no id, no page of another).
     let (_, page) = t.view(&w.acme, &pat, None).await.expect("the page");
     let mut keys: Vec<String> = page["payment"].as_object().expect("payment").keys().cloned().collect();
@@ -4464,12 +4474,14 @@ async fn paying() {
     // The capture Sign asked, under its key: one receipt at the gate.
     let keyed: i64 = {
         let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
-        let n = sqlx::query_scalar("select count(*) from logic_effect where tenant_id = $1 and capability = 'payments.payment_intent.capture' and effect_key like $2")
-            .bind(w.acme.id)
-            .bind(format!("%sign-capture:{r1}%"))
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
+        let n = sqlx::query_scalar(
+            "select count(*) from logic_effect where tenant_id = $1 and capability = 'payments.payment_intent.capture' and effect_key like $2",
+        )
+        .bind(w.acme.id)
+        .bind(format!("%sign-capture:{r1}%"))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         n
     };
