@@ -3817,6 +3817,28 @@ async fn unreachable_within_the_day() {
     assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "{r:?}");
 }
 
+#[test]
+fn a_missing_time_stamp_connection_never_seals_unstamped() {
+    run(missing_connection_after_a_day());
+}
+
+/// sign-L1 (the lead's question 2): the settings name a connection that does not exist (the old `time_stamped` half).
+/// Only an UNREACHABLE authority falls back after a day; a missing one is any other error: even a day late the seal is
+/// not made, the reason is kept for the sender, and upkeep keeps trying until the setting is put right.
+async fn missing_connection_after_a_day() {
+    let (t, acme, asha, mira, settings, id) = waiting_seal(25).await;
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "nowhere"})), None).await.unwrap();
+    let outcome = ferrum_app_sign::maintenance(&t.k, acme.id).await;
+    assert!(!matches!(outcome, Err(Error::Unavailable(_))), "a missing connection is not an unreachable authority: {outcome:?}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "never sealed unstamped: {r:?}");
+    // Put right, the next upkeep seals it with the authority's stamp.
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa"})), None).await.unwrap();
+    t.maintenance(&acme).await;
+    let verdict = t.action(&asha, id, "verify", json!({})).await;
+    assert_eq!((verdict["status"].clone(), verdict["seal"]["timestamp"].clone()), (json!("Completed"), json!(STAMPED_AT)), "{verdict}");
+}
+
 // ───────────────────────────── S11-G3-office ─────────────────────────────
 
 /// A Word file's bytes: a ZIP's magic, then anything.
@@ -4225,7 +4247,36 @@ async fn paying() {
     let m = refused(t.sign(&w.acme, &pat, None, body.clone()).await, "invalid");
     assert!(m.contains("pay before you sign"), "{m}");
     t.sign(&w.acme, &oli, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.expect("the other signer is not held by the payment");
-    let (_, first) = t.pay(&w, &pat).await.expect("a payment page");
+
+    // only_the_payer_on_their_own_step_starts_one_payment_on_the_makers_terms (the lead's question 1: Payments is called
+    // with Sign's rights, so what a signer can make it do is everything this route lets them do).
+    let payments_of = |r: Uuid| {
+        let (t, w) = (&t, &w);
+        async move { t.scalar::<i64>(&w.acme, "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text", r).await }
+    };
+    let m = refused(t.pay(&w, &oli).await, "forbidden");
+    assert!(m.contains("another signer pays"), "{m}");
+    assert_eq!(payments_of(r1).await, 0, "a signer who does not pay starts nothing");
+    {
+        // A Sequential request where the payer signs second: before their turn they start nothing.
+        let d = json!({"title": "Turn", "document": t.upload(&w.asha, "q.pdf", &contract_pdf("Turn")).await, "signing_mode": "Sequential",
+            "payment_amount": "75.00", "payment_role": "Payer", "spay_account": w.holding.to_string(),
+            "signers": [{"role": "Other", "name": "Oli", "email": "oli@other.test", "signing_order": 1}, {"role": "Payer", "name": "Pat", "email": "pat@payer.test", "signing_order": 2}],
+            "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50), field("Other", "Signature", "O", 1, 320, 600, 200, 50)]});
+        let seq = uid(&t.k.insert(&w.asha, "SignRequest", obj(d)).await.unwrap());
+        t.k.run_action(&w.asha, "SignRequest", seq, "send", json!({})).await.expect("sent");
+        let row = signer_row(&t.get(&w.asha, "SignRequest", seq).await, "Payer");
+        let early = token_for(&t.key(&w.acme).await, w.acme.id, seq, uid(&row), "pat@payer.test");
+        let m = refused(t.pay(&w, &early).await, "forbidden");
+        assert!(m.contains("not your turn"), "{m}");
+        assert_eq!(payments_of(seq).await, 0, "no payment before the payer's own step");
+    }
+    // Whatever the payer posts, the payment is the maker's: the amount, the account, this request.
+    let (_, first) = t
+        .json(&w.acme, "POST", &format!("/signing/{pat}/payment"), None, Some(json!({"amount": "1.00", "account": w.manual.to_string(), "id": Uuid::now_v7().to_string(), "refund": true})))
+        .await
+        .expect("a payment page");
+    assert_eq!(first.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["pay_url".to_string()]), "the answer is the page only: {first}");
     let url = first["pay_url"].as_str().expect("pay_url").to_string();
     let (status, pi) = t.payment_of(&w, r1).await;
     assert_eq!(status, json!("Awaiting"));
@@ -4241,6 +4292,13 @@ async fn paying() {
         (json!("Manual"), json!("SignRequest"), json!("signing"), Some("500".to_string())),
         "{p:?}"
     );
+    assert_eq!((p["account"].clone(), p["source_id"].clone()), (json!(w.holding.to_string()), json!(r1.to_string())), "the maker's account, this request: {p:?}");
+    // The signer's page shows their own request's payment and nothing of the payment itself (no id, no page of another).
+    let (_, page) = t.view(&w.acme, &pat, None).await.expect("the page");
+    let mut keys: Vec<String> = page["payment"].as_object().expect("payment").keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["amount", "currency", "mine", "status"], "{page}");
+    assert!(!page.to_string().contains(&pi.to_string()), "the payment's id is not shown: {page}");
     let (_, again) = t.pay(&w, &pat).await.expect("the same page");
     assert_eq!(again["pay_url"], json!(url), "a payable payment is answered again");
     let made: i64 = t.scalar(&w.acme, "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text", r1).await;
@@ -4272,6 +4330,10 @@ async fn paying() {
     t.dispatch().await;
     t.dispatch().await;
     assert_eq!(t.count(&w.acme, r1, "Payment Authorized").await, 1, "the same authorisation, told again, is recorded once");
+    // A second press once authorised starts nothing.
+    let m = refused(t.pay(&w, &pat).await, "invalid");
+    assert!(m.contains("your payment is already made"), "{m}");
+    assert_eq!(payments_of(r1).await, 1);
 
     // completion_asks_the_capture_and_the_event_marks_it_captured
     let (_, done) = t.sign(&w.acme, &pat, None, body.clone()).await.expect("the payer signs");
@@ -4297,6 +4359,33 @@ async fn paying() {
     let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi, false).await.unwrap();
     assert!(p["captured_amount"].as_str().is_some_and(|a| a.starts_with("500")), "{p:?}");
     assert_eq!(w.fake.calls(&format!("POST /payments/{}/capture", chosen(pi, 1))), 1, "one capture at the provider");
+
+    // capture_once (the lead's question 3): a second press, a replay of the signing link, and retried jobs and events each
+    // leave one payment and one capture.
+    let _ = t.pay(&w, &pat).await;
+    let _ = t.sign(&w.acme, &pat, None, body.clone()).await;
+    let _ = t.sign(&w.acme, &oli, None, json!({"consent": true, "signature": {"text": "Oli"}})).await;
+    assert_eq!(ferrum_app_sign::seal_check(&t.k, w.acme.id).await.ok(), Some(0), "nothing waits for its seal");
+    {
+        // Every event of this payment delivered again, as a retried dispatch would.
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        sqlx::query("update outbox set processed_at = null where tenant_id = $1 and record_id = $2").bind(w.acme.id).bind(pi).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    for _ in 0..2 {
+        t.maintenance(&w.acme).await;
+        t.jobs().await;
+        t.dispatch().await;
+    }
+    t.sql(&w.acme, "update e_sign_request set updated_at = now() - interval '1 hour' where tenant_id = $1 and id = $2", r1).await.unwrap();
+    t.maintenance(&w.acme).await;
+    t.jobs().await;
+    assert_eq!(payments_of(r1).await, 1, "one payment");
+    assert_eq!(w.fake.calls(&format!("POST /payments/{}/capture", chosen(pi, 1))), 1, "one capture at the provider");
+    assert_eq!(t.count(&w.acme, r1, "Payment Captured").await, 1, "the capture is recorded once on the request");
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Captured"));
+    let refunds: i64 = t.scalar(&w.acme, "select count(*) from e_payment_refund where tenant_id = $1 and intent = $2", pi).await;
+    assert_eq!(refunds, 0, "nothing a signer does refunds");
 
     // a_refused_capture_leaves_the_request_completed_and_says_so
     let (r2, pat2, oli2) = t.paid_request(&w, "Refused", "500.00", w.holding).await.expect("sent");
