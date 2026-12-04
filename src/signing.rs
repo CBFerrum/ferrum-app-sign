@@ -684,7 +684,7 @@ async fn print_values(k: &Kernel, sys: &Ctx, token_str: &str, c: &Client, body: 
         && matches!(gate(&o), Ok(None))
         && !crate::provider::digital(&o.request)
         && !code_pending(&o)
-        && crate::payments::gate(&sys, &o.request, &o.signer).is_ok()
+        && crate::payments::gate(sys, &o.request, &o.signer).is_ok()
         && code_given(&o, c).await;
     let Some(plan) = ready.then(|| prepare(&o, body, &sys.today().to_string()).ok()).flatten() else { return Ok(vec![]) };
     let fields = o.my_fields();
