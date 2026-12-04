@@ -14,7 +14,7 @@
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-data-336791?style=flat-square&logo=postgresql&logoColor=white)
 ![React](https://img.shields.io/badge/React%20%2B%20TypeScript-interface-0ea5e9?style=flat-square&logo=react&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-20%20Rust%20%C2%B7%20107%20interface-16a34a?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-89%20Rust%20%C2%B7%20120%20interface-16a34a?style=flat-square)
 
 ### Send a PDF for signature, follow it, and keep a sealed copy with its evidence.
 
@@ -34,7 +34,8 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 - 🧾 **Evidence anyone can check.** The signed document is a byte-exact prefix of the sealed file, so anyone can verify it with `head -c <length> sealed.pdf | sha256sum`, without trusting the server. Every step is in a hash-chained audit trail.
 - 📱 **Signers need no account.** They open a personal, expiring, single-use link on any device, with an optional one-time code, and sign by drawing or typing.
 - 🛣️ **Real routing.** Sequential, parallel or equal-order signers, copy-only recipients, signing groups where any one signs, and signers who can hand over to a colleague.
-- 🤖 **For people and AI agents.** Requests, templates and the audit trail are ordinary Ferrum records, so they are in the REST and MCP APIs and in events other apps and automations can use.
+- 🤖 **Open to people and agents.** Requests, templates and the audit trail are ordinary Ferrum records, so they are in the REST and MCP APIs and in events other apps and automations can use. Every action declares what an agent may do with it: the signature level, the providers, who pays and how much are a person's decision.
+- 💳 **Payment while signing.** With the Payments app, a signer can be asked to pay: authorised before they sign, taken once everyone has signed.
 - 🌍 **Many languages.** The interface and the signing page come in English, Arabic and Hindi and mirror for right to left.
 
 ## 🎯 At a glance
@@ -43,11 +44,11 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 |---|---|
 | 📦 **Version** | 0.8.1 |
 | 🖥️ **Kind** | Its own interface at `/sign/` and a page for signers at `/sign/s/{workspace}/{token}`, with Ferrum's records screens for the rest |
-| ➕ **What it adds** | 7 entities in one package, 2 roles, 3 reports, a launcher app, a Create menu entry, one message template, 4 events other apps can follow, an assistant |
+| ➕ **What it adds** | 10 entities (5 records and 5 line tables), 2 roles, 3 reports, 7 message templates, 3 connection descriptions (time-stamping, remote signing, identity provider; shipped for the workspace to fill in), 5 events other apps can follow, a launcher app, a Create menu entry, an assistant. A second package, `sign_payments` (the connector app "Sign Payment at Signing"), adds payment at signing |
 | 🧱 **Depends on** | The platform's `core` package. Nothing else is required |
-| 🤝 **Works with** | Mail (emails are Communications on the request, sent and retried by Mail), Contracts (follows a signature), any record a request is about |
+| 🤝 **Works with** | Mail (emails are Communications on the request, sent and retried by Mail), Contracts (follows a signature), Payments (through the connector), any record a request is about |
 | 🌍 **Languages** | English, Arabic, Hindi |
-| 🧪 **Tests** | 20 Rust test functions and 107 interface tests, counted from the source |
+| 🧪 **Tests** | 89 Rust test functions and 120 interface tests, counted from the source |
 | 📄 **Licence** | AGPL-3.0-only |
 
 ## 📸 Screenshots
@@ -103,6 +104,7 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 - **Any real PDF.** Upload a PDF or start from a template. Only real PDFs are accepted: the file must parse, must not be encrypted, and is at most 25 MB and 1 to 1,000 pages. A page generated as HTML by a server with no PDF service is refused with a message naming the missing service, so a request is never left stuck.
 - **A few steps.** Who signs and in what order, where each of them signs, and a last look that says in words what is still missing.
 - **Fields placed on the real pages.** Drag Signature, Initials, Date Signed, Name, Text and Checkbox fields from a palette, or add, move, resize with the arrow keys, copy and delete them from the keyboard. One colour per signer, undo, zoom and exact numbers for the selected box. Fields are checked against the page geometry, rotation included, and a field must name an existing signer role and lie inside its page.
+- **Word, Excel and PowerPoint as the source.** An Office file (recognised by its name and first bytes) is made a PDF by the server's PDF service at upkeep, outside any transaction, and the draft keeps the person's file if it was changed meanwhile. A conversion that keeps failing stops after five tries and the draft says why; with no PDF service the draft stays and its sender is told.
 - **Several signers.** Each has a role (unique in the request), name and email, and a routing order. Sequential requests go to the lower numbers first; equal numbers sign in parallel.
 - **Recipients who do not sign.** A signer's action can be "Receive a Copy": they get the completed document but do not sign, and do not hold anything up.
 - **Signing groups.** Put several signers in a group so that any one of them signs and the others become "Not Needed".
@@ -126,10 +128,14 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 - **Decline with a reason.** The request ends for everyone and the sender is told.
 - **Opened by another app.** A signer whose `delivery` is Link gets no mail: the app that asked opens their page with `signing_link`, a link that lasts 1 to 60 minutes and opens only that signer's page; their bare link opens nothing. It can be framed on a site the workspace allows.
 - **In person.** A signer marked In Person signs on the sender's device: the host confirms they checked who is signing and is named in the trail and on the certificate. Only a person signed in at the screen can host.
+- **Back to the app that opened it.** `signing_link` takes a `return_url`, an https address of this workspace: after signing or declining, the page goes there.
+- **The signer's language.** The signing page, its fallback page and the consent sentence follow the language the platform gives the visitor (direction included) and carry the address's brand.
 - **Reassign.** When the sender allows it, a signer can hand over to a colleague (an event is recorded).
 - **Plain answers when a link cannot be used.** The page says plainly when a link is spent, withdrawn, expired or not yet the signer's turn.
 - **The kind of signature, said openly.** The page and the certificate say which level each signature has (simple with an audit trail, or advanced or qualified through the named trust service) and how each signer was checked.
 - **Real pages.** Every page of the document is drawn in the browser (with pdf.js, loaded only when a document opens), so signers read each page where they sign.
+- **Pays first, when asked to.** On a request with a payment, the paying signer authorises it on Payments' page (opened in a new tab; the signing page polls) before they can sign, on every signing path including a signature provider's.
+- **No referrer.** The signing page sends no `Referer`, so its address, which carries the signer's link, never reaches another server's log.
 - **Safe and repeatable.** Each submission locks the request; a repeated identical submission (a retry after a lost answer) returns the first answer and changes nothing; signers of a parallel request may sign at the same moment and the document is sealed once.
 
 ### 🔐 Identity
@@ -137,6 +143,19 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 - **Link security.** Personal links carry a 128-bit HMAC tag (and a link issued for an app's signer, also its moment) under a key kept as a sealed secret, are compared in constant time, expire, and are single-use. A forged, tampered or retired link gets the same answer as an unknown one. Responses are marked not to be cached, indexed or leaked through referrers.
 - **Access code.** An optional code the sender tells the signer separately. It is stored only as an Argon2id hash and never emailed. Five wrong tries lock the link for 15 minutes.
 - **One-time codes.** A request, or a single signer, can require a code by email or by text message. The code works once, for ten minutes, a sixth try is refused, and signing is refused until it is confirmed. The certificate says how each signer was checked. Text codes need the platform's text-message channel.
+
+### 💳 Payment while signing
+
+Needs the Payments app and the connector **Sign Payment at Signing** (`sign_payments`), and a payment account that can hold a payment until it is captured.
+
+- **The maker sets it.** A request names an amount, a payment account (the amount is in its currency) and the signer role that pays. Whatever the signer's browser sends, the payment is that amount, through that account, for that request. The terms of a sent request never change.
+- **Authorised, then signed, then taken.** The paying signer's card is authorised before they can sign; the money is captured once, when the request completes; and the hold is released if the request is declined, voided or expires.
+- **A lapsed hold.** A payer whose hold lapses during a provider signature is stopped twice: before the trust service is asked to sign, and again under the request's lock when it answers. That stop reads "expired" and does not count towards the signer's lockout.
+- **If it cannot be collected**, signing still completes, the request reads **Not Collected** (or **Capture Failed**), and the sender is told by a message.
+- **Ask for Payment Again.** A link is mailed to the payer (or shown to the sender), open for the account's link days (7 by default, at most 90) rather than a payment page's hour, and each press makes one new payment. It can be used once a payment has ended. Marking a payment Not Collected releases one still live first.
+- **Seen on the request.** Its payment status (Awaiting, Authorized, Capturing, Captured, Capture Failed, Voiding, Voided, Lapsed, Not Collected, Refunded, Disputed) and its movements are on the request; refunds and disputes are made and read in Payments. Every movement is read back from Payments and each event is taken once.
+- **If the connector is removed after sending**, the payer is held: their page says the payment is unavailable, pressing Pay tells the sender (void and send again without the payment, or reinstall), and the other signers can still sign.
+- **Nothing of the signer's link goes to Payments.**
 
 ### 🔎 Following a request
 
@@ -156,6 +175,7 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 - **A hash-chained audit trail.** Sent, Viewed, Signed, Declined, Reminded, Resent, Corrected, Access Denied, Voided, Expired, Completed, Code Sent, Identity Verified, Reassigned and Not Needed. Each event is chained to the previous one by SHA-256, is read-only for everyone (a database trigger refuses updates), and the signer's address is kept only as a salted hash.
 - **Public verification.** A public endpoint checks a presented PDF: it answers whether it is exactly a document sealed here whose stored copy still matches, with its request number and signers.
 - **Evidence is kept.** The original belongs to its first Sent event and the sealed PDF to its Completed event. Only an administrator can delete them, and a personal-data erasure keeps them, because they are the evidence of a signature.
+- **Time-stamp rules.** If the workspace uses a time-stamping authority, it is always asked. A seal goes without a time stamp only when the authority cannot be reached a day after the last signature, and the certificate and the trail say so. A missing connection or a wrong answer never produces an unstamped seal. A wrong answer on a digital signature applies nothing, is not the signer's failure, and the signer's next start waits ten minutes so no second signature is spent meanwhile. Provider connections must be https unless the operator allows private addresses, and preparing a digital signature is limited to five revisions per signer in a quarter hour.
 - **A typed signature and text in any script.** Stamped text uses the PDF standard fonts; a typed signature or initials the fonts cannot show is stamped as the signer's browser drew it, and the text itself is kept (on the signer and the trail; the certificate says the mark was drawn by the signer's browser). A field value the fonts cannot show is printed by the server's PDF service, with the fonts it has, as a one-line PDF placed in the field's box; without a PDF service such a value is refused rather than printed as `?`.
 
 ### ✉️ Notices and reminders
@@ -163,7 +183,7 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 - **With the Mail app,** invitations (when a signer's turn comes), reminders, withdrawal notices and the sealed copy are Communications on the request's timeline, sent and retried by Mail.
 - **Without Mail,** invitations, reminders and withdrawals go through the server's mailer, and the completion email carries the signed PDF when the mailer can attach files. When the workspace sends no email at all, actions return the links and the sender gets in-app notifications with them.
 - **Automatic reminders and expiry.** Every minute, requests past their end become Expired (the sender is told), signers whose turn it is are reminded on the cadence up to the maximum, each once, and stuck sealings are retried. Expiry and sealing count a "Not Needed" group member and a copy-only recipient as done.
-- **Events for other apps and automations.** `request_completed`, `request_declined`, `request_expired`, `request_voided` (with the reason) and `request_failed`.
+- **Events for other apps and automations.** `request_completed`, `request_declined`, `request_expired`, `request_voided` (with the reason) and `request_failed`. Payment events (Authorized, Captured and the rest) are in the audit trail.
 
 ### 📊 Reports
 
@@ -225,14 +245,16 @@ flowchart LR
     subgraph Server["Ferrum server"]
         API["REST, MCP, public endpoints"]
         K["Kernel - permissions, RLS, audit"]
-        APP["Sign - 7 entities, 2 roles"]
+        APP["Sign - 10 entities, 2 roles"]
     end
     DB[("PostgreSQL")]
     MAIL["Mail app"]
+    PAY["Payments app"]
     UI --> API --> K --> DB
     SG --> API
     K <--> APP
     APP --> MAIL
+    APP -.->|"connector"| PAY
 ```
 
 Sign is ordinary Ferrum metadata and Rust, so requests get lists, forms, search, permissions, an audit trail and the REST and MCP APIs. The signer's page talks to a small set of public endpoints authenticated by the signer's link only.
@@ -247,6 +269,7 @@ Sign is ordinary Ferrum metadata and Rust, so requests get lists, forms, search,
 | Sign Template | A reusable PDF with roles and fields | name, title, message, document, signing mode (Sequential or Parallel), expiry days, disabled |
 | Sign Template Role | A role in a template | role, order, default name, default email |
 | Sign Event | The append-only audit trail | request, sequence, event, time, signer, actor, hashed address, device, details, previous hash, event hash |
+| Sign Document, Sign Bulk Send, Sign Bulk Recipient | The extra documents of a request, and a bulk send to a list with its recipients | file, order; list, status, rows made |
 | Sign Settings | One per workspace | sender name, public URL, link expiry days, reminder cadence, maximum reminders, signing key (sealed secret) |
 
 ### 👥 Roles
@@ -267,11 +290,13 @@ Sign is ordinary Ferrum metadata and Rust, so requests get lists, forms, search,
 | Verify | Recomputes the document hashes and the audit chain |
 | Rotate Signing Key | Replaces the key that signs links; old links stop working |
 | Create Request (on a template) | A draft request from a template |
+| Ask for Payment Again | Asks the paying signer for one new payment, by link |
 
 ### 🧮 Jobs and messages
 
 - **Every minute (upkeep):** expire requests, send due reminders, retry sealing.
-- **Message template:** "Signing code", the email or text that carries a one-time code (it works once, for ten minutes).
+- **Message templates:** "Signing code" (email or text, works once, for ten minutes), the invitation, the reminder, the withdrawal, the completed copy, "Payment not collected" (to the sender) and "Payment asked again" (to the payer). A workspace edits them.
+- **Upkeep** also makes Office files into PDFs and reads the payments a request waits for, so a lost event changes nothing.
 
 ## 🔌 Integrations
 
@@ -282,10 +307,14 @@ Sign is ordinary Ferrum metadata and Rust, so requests get lists, forms, search,
 | Any record | `reference_entity` and `reference_id` link a request to a record; a button can send from it | Read access to the record |
 | Platform text-message channel | One-time codes by text message | A text channel set up in the platform |
 | PDF service | Pages generated by other apps, and Word, Excel and PowerPoint files, are made into PDFs before they can be signed; field values in scripts the standard fonts cannot show are printed by it. Install the fonts for the scripts you need in its image | `FERRUM_PDF_URL` |
+| Payments | The connector `sign_payments` asks Payments to authorise, capture or release a payment, once per key, through its declared operations | The Payments app 0.3 or later and an account that can hold a payment |
+| Remote signing service, identity provider, time-stamping authority | Described connections the workspace fills in; the signing service follows the Cloud Signature Consortium API, the identity provider is OpenID Connect, the authority is RFC 3161 | The provider's accounts and keys, and trust anchors for the signing service |
 | Webhooks and automations | `request_completed`, `request_declined`, `request_expired`, `request_voided`, `request_failed` | Platform webhooks |
 | Public verification | Anyone can check a PDF against the stored original | Nothing |
 
-**What the tests exercise.** The tests send emails through Mail's own queue (a Communication), not to a real mail server. One-time codes by text message are read from the platform's test channel, not a real text-message provider. No PDF service runs in them: a generated page is only checked to be refused, naming the missing service. PDF parsing, stamping and sealing run for real.
+Every action declares what an agent may do with it.
+
+**What the tests exercise.** The tests send emails through Mail's own queue (a Communication), not to a real mail server. One-time codes by text message are read from the platform's test channel, not a real text-message provider. No PDF service runs in them: a generated page is only checked to be refused, naming the missing service. PDF parsing, stamping and sealing run for real. The payment path ran against Payments' stand-in provider, and the trust service, identity provider and time-stamping authority against stand-ins: nothing has run against a real processor, a real trust service, a real authority or a real identity provider.
 
 ## 📊 How it compares
 
@@ -309,7 +338,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 | One-time code by text message | 🟡 ¹ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | ID document and selfie check | ❌ | ✅ | ✅ | 🟡 | ✅ | ❌ |
 | Aadhaar eSign | ❌ | 🟡 | 🟡 | ❌ | ✅ | ❌ |
-| Advanced or qualified digital signature (PAdES, eIDAS) | ✅ ⁴ | ✅ | ✅ | 🟡 | ✅ | ✅ |
+| Advanced or qualified digital signature (PAdES, eIDAS) | 🟡 ⁴ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Tamper-evident audit trail and certificate | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Signed copy checkable with a plain hash command | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Reminders and expiry | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -317,7 +346,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 | Word and Office files as the source | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Several documents in one request | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | In-person signing | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Payments collected at signing | ✅ ⁶ | ✅ | ✅ | ❌ | 🟡 | ❌ |
+| Payments collected at signing | 🟡 ⁶ | ✅ | ✅ | ❌ | 🟡 | ❌ |
 | Branding and editable email wording | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Webhooks and embedded signing | ✅ ³ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Sign from any business record, result returned to it | ✅ | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 |
@@ -331,9 +360,9 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 ¹ The option is built; it needs the platform's text-message channel, which depends on a provider you set up.
 ² The invitation, reminder, withdrawal and signed-copy mails are message templates the workspace edits; the brand and the consent sentence are Sign Settings.
 ³ Sign records and their events are in the REST and MCP APIs and in the outbox, so webhooks and automations work. The signing page may be framed on the sites a Sign Manager allows (Allow Embedding), and it tells the framing site when the signer is done.
-⁴ Through a remote signing service (Cloud Signature Consortium API v2) the workspace connects, with the trust anchors it sets; the level is the anchor's. Revocation is not checked. No service is bundled.
+⁴ Through a remote signing service (Cloud Signature Consortium API v2) the workspace connects, with the trust anchors it sets; the level is the anchor's. Revocation is not checked. No service is bundled, and it has only run against a stand-in service.
 ⁵ A typed signature or initials show in any script (drawn by the signer's browser, the text kept); field values in other scripts are printed by the server's PDF service, with the fonts it has.
-⁶ With the Payments app and Sign's Payments connector (`sign_payments`), through a payment account that can hold a payment until it is captured. Refunds are made in Payments.
+⁶ With the Payments app and Sign's Payments connector (`sign_payments`), through a payment account that can hold a payment until it is captured. Refunds are made in Payments. Not yet run against a real processor.
 
 ### 🏆 Where Sign stands out
 
@@ -361,6 +390,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 - [x] **0.8.1** Ask for Payment Again makes a payment link open for days; a refused capture can be asked again; the signing page sends no referrer; a payment gone with the connector is said plainly; a wrong answer from the time-stamping authority is never the signer's failure.
 - [x] **0.8.0** A payment collected at signing (with the Payments app and Sign's Payments connector): authorised by the payer before they sign, taken when everyone has signed, released otherwise; Word, Excel and PowerPoint files as the source, made PDFs by the server's PDF service; field values in any script printed by the PDF service; a certificate without an e-mail address matched by the identity number the sender gave; the app that opened a signer's page gets them back (`return_url`); the fallback signing page in the visitor's language and the address's brand; a seal or a digital signature without a time stamp only when the authority cannot be reached, and said so; https only for signing and identity connections; preparing a digital signature limited per signer.
 - [x] **0.7.0** Advanced and Qualified signatures through a remote signing service (a person's choice for an agent), each signer with their own certificate; signers confirmed by an identity provider; a typed signature in any script; a seal without a time stamp only when the authority cannot be reached for a day after the last signature (said on the certificate and in the trail).
+- [x] **0.6.2** Every action says what an agent's call of it is: setting the seal key, allowing embedding, creating a signing link and starting a bulk send stay a person's decision; voiding and rotating are destructive.
 - [x] **0.6.1** Security fixes to the digital seal: a seal key given with Set Seal no longer reaches the audit trail; a seal certificate out of its dates or not issued for signing is refused; PAdES baseline signed attributes; an attachment only after the signer's one-time code. **Upgrade note:** a seal key given with Set Seal before this release was recorded in the audit trail: replace the key and certificate.
 - [x] **0.6.0** Dropdown, choice-box, number and attachment fields; several documents in one request; the workspace's wording as message templates, brand and its own consent sentence; a digital seal (PAdES, no later change allowed) on every finished document with the audit trail inside it and an optional time stamp; bulk send; embedding on allowed sites.
 - [x] **0.5.3** A workspace that already holds a Completed request without its seal still upgrades; upkeep seals it. A signed-in customer opens a signing link like anyone.
@@ -384,7 +414,8 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 ### 🔜 Next up
 
 **Signature strength**
-- [ ] Advanced and qualified signatures through a trust service provider, and Aadhaar eSign through a provider.
+- [ ] A first run of advanced and qualified signatures, payment at signing, time stamps and identity against real providers (so far only stand-ins), and Aadhaar eSign through a provider.
+- [ ] Certificate revocation checks, and matching a qualified certificate that carries no e-mail address without the identity number the sender gave.
 - [ ] An ID document and selfie check through a provider.
 
 **Preparing documents**
@@ -468,20 +499,22 @@ With a development server started with `FERRUM_DEV_UI=1`, `ferrum-app dev --ui` 
 
 ```text
 app.yaml              the manifest: id, version, launcher entry, signer page, Create menu
-packages/sign/        entities, roles, reports, message template, events, SQL, README with the API
+packages/sign/        entities, roles, reports, message templates, events, connection descriptions, SQL, README with the API
+packages/sign_payments/ the payment fields added to a request when Payments is installed
+connectors/payments/  the manifest of the connector app "Sign Payment at Signing"
 src/                  Rust: requests, templates, signing, sealing, PDF stamping, audit events,
                       identity checks, notices, upkeep jobs, public endpoints
 ui/src/               React interface: requests, new request, field placement, templates,
                       the signer's page and signature pad
 ui/src/locales/       Arabic and Hindi words
 tests/                integration tests against PostgreSQL and the Mail app
-docs/                 banner and screenshots
+docs/                 banner and screenshots (docs/assets)
 CHANGELOG.md          what changed in each version
 ```
 
 ## 📜 Changelog
 
-Every release is described in [CHANGELOG.md](CHANGELOG.md). The latest is **0.3.5**, which labels Sign a simple electronic signature and caps the public routes' request size; **0.3.4** rebuilt on Ferrum-Frontend 06bd1a2; **0.3.2** gave signer links the platform's stable address, and **0.3.0** added one-time codes, copy-only recipients, signing groups and signing from any record.
+Every release is described in [CHANGELOG.md](CHANGELOG.md). The latest is **0.8.1**, which makes "Ask for Payment Again" a link open for days and hardens the payment and time-stamp paths; **0.8.0** added payment at signing, Office files as sources and `return_url`; **0.7.0** added advanced and qualified signatures.
 
 ## 🤝 Contributing
 
