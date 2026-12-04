@@ -159,11 +159,32 @@ pub(crate) async fn convert_pending(k: &Kernel, ctx: &Ctx) -> Result<usize> {
         match convert_one(k, ctx, id).await {
             Ok(true) => done += 1,
             Ok(false) => {}
-            // Left for the next run.
-            Err(e) => tracing::warn!(tenant = %ctx.tenant, request = %id, "making a PDF of an Office document failed: {e}"),
+            // Left for the next run, a few times: then the draft says why, as for a file that cannot be converted.
+            Err(e) => {
+                tracing::warn!(tenant = %ctx.tenant, request = %id, "making a PDF of an Office document failed: {e}");
+                if tried_enough(k, ctx, id).await.unwrap_or(false) {
+                    let why = format!("it could not be made a PDF after {CONVERT_TRIES} tries: {}", crate::clean(&e.to_string(), 300));
+                    if let Err(e) = not_converted(k, ctx, id, &why).await {
+                        tracing::warn!(tenant = %ctx.tenant, request = %id, "recording a failed conversion failed: {e}");
+                    }
+                }
+            }
         }
     }
     Ok(done)
+}
+
+/// How many runs may fail to make a draft's PDF for a passing reason before the draft says why.
+const CONVERT_TRIES: i64 = 5;
+
+/// One more failed run for the draft (under its lock): whether that was the last allowed.
+async fn tried_enough(k: &Kernel, ctx: &Ctx, id: Uuid) -> Result<bool> {
+    let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+    let doc = crate::lock_request(k, ctx, &mut tx, id).await?;
+    let n = crate::int(&doc, "convert_tries") + 1;
+    k.set_values_tx(ctx, &mut tx, "SignRequest", id, crate::request::obj(json!({"convert_tries": n}))).await?;
+    tx.commit().await?;
+    Ok(n >= CONVERT_TRIES)
 }
 
 async fn forget(k: &Kernel, ctx: &Ctx, files: impl IntoIterator<Item = Uuid>) {
