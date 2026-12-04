@@ -3226,7 +3226,7 @@ async fn digital_unstamped() {
     let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
     let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
     let (seen, authority, _) = providers(&t, &acme).await;
-    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa-down", &stand_in_down().await)).await.expect("the authority out of service");
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_down", &stand_in_down().await)).await.expect("the authority out of service");
     let d = json!({"title": "Unstamped", "document": t.upload(&asha, "u.pdf", &contract_pdf("Unstamped")).await, "signature_level": "Qualified",
         "signing_provider": "qtsp", "signers": [{"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
         "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
@@ -3234,7 +3234,7 @@ async fn digital_unstamped() {
     let sent = t.action(&asha, id, "send", json!({})).await;
     let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
     let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
-    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa-down"})), None).await.unwrap();
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa_down"})), None).await.unwrap();
     acting_for(&seen, &authority, "Ana Alves", "ana@client.test");
     assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
     let back = provider_round(&t, &acme, &ana).await;
@@ -3735,7 +3735,7 @@ async fn sealed_text(t: &T, ctx: &Ctx, request: Uuid) -> String {
     out.join(" ")
 }
 
-/// sign-L1's setting: the workspace's seal asks `tsa-down` (503 to everything), `tsa` (answering) is beside it; one request
+/// sign-L1's setting: the workspace's seal asks `tsa_down` (503 to everything), `tsa` (answering) is beside it; one request
 /// is signed and its seal waits, the signature and the request's last change moved `hours` back.
 async fn waiting_seal(hours: i64) -> (T, Tenant, Ctx, Ctx, Uuid, Uuid) {
     let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
@@ -3744,10 +3744,10 @@ async fn waiting_seal(hours: i64) -> (T, Tenant, Ctx, Ctx, Uuid, Uuid) {
     let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
     let (up, down) = (stand_in_tsa().await, stand_in_down().await);
     t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa", &up)).await.expect("the authority");
-    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa-down", &down)).await.expect("the authority out of service");
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_down", &down)).await.expect("the authority out of service");
     let (id, token) = t.one_signer_request(&asha, "Late", &contract_pdf("Late")).await;
     let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
-    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa-down"})), None).await.unwrap();
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa_down"})), None).await.unwrap();
     t.sign(&acme, &token, None, json!({"consent": true, "signature": {"text": "Cleo Client"}})).await.unwrap();
     let r = t.get(&asha, "SignRequest", id).await;
     assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null(), "not sealed while the authority answers 503: {r:?}");
@@ -3840,8 +3840,8 @@ async fn wrong_answer_after_a_day() {
         }
     });
     let (t, acme, asha, mira, settings, id) = waiting_seal(25).await;
-    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa-wrong", &format!("http://{addr}"))).await.expect("the wrong authority");
-    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa-wrong"})), None).await.unwrap();
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_wrong", &format!("http://{addr}"))).await.expect("the wrong authority");
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa_wrong"})), None).await.unwrap();
     let outcome = ferrum_app_sign::maintenance(&t.k, acme.id).await;
     assert!(!matches!(outcome, Err(Error::Unavailable(_))), "a wrong answer is not unreachable: {outcome:?}");
     let r = t.get(&asha, "SignRequest", id).await;
@@ -3939,7 +3939,11 @@ async fn office_changed_meanwhile() {
     let id = office_request(&t, &asha, false).await;
     let mine = contract_pdf("The person's own");
     let path = t.upload(&asha, "own.pdf", &mine).await;
-    seen.lock().unwrap().then = Some(format!("update e_sign_request set document = '{path}', page_count = null where id = '{id}'"));
+    // As the workspace (its rows are walled by tenant): the person's own PDF lands while the Office file is converted.
+    seen.lock().unwrap().then = Some(format!(
+        "begin; select set_config('ferrum.tenant_id', '{}', true); update e_sign_request set document = '{path}', page_count = null where id = '{id}'; commit;",
+        acme.id
+    ));
     t.maintenance(&acme).await;
     let r = t.get(&asha, "SignRequest", id).await;
     assert_eq!(r["document_sha256"], json!(sha(&mine)), "the person's PDF stays: {r:?}");
@@ -4295,7 +4299,6 @@ async fn paying() {
     let body = json!({"consent": true, "signature": {"text": "Pat"}});
     let m = refused(t.sign(&w.acme, &pat, None, body.clone()).await, "invalid");
     assert!(m.contains("pay before you sign"), "{m}");
-    t.sign(&w.acme, &oli, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.expect("the other signer is not held by the payment");
 
     // only_the_payer_on_their_own_step_starts_one_payment_on_the_makers_terms (the lead's question 1: Payments is called
     // with Sign's rights, so what a signer can make it do is everything this route lets them do).
@@ -4306,6 +4309,7 @@ async fn paying() {
     let m = refused(t.pay(&w, &oli).await, "forbidden");
     assert!(m.contains("another signer pays"), "{m}");
     assert_eq!(payments_of(r1).await, 0, "a signer who does not pay starts nothing");
+    t.sign(&w.acme, &oli, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.expect("the other signer is not held by the payment");
     {
         // A Sequential request where the payer signs second: before their turn they start nothing.
         let d = json!({"title": "Turn", "document": t.upload(&w.asha, "q.pdf", &contract_pdf("Turn")).await, "signing_mode": "Sequential",
