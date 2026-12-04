@@ -2804,6 +2804,8 @@ struct Seen {
     email: String,
     /// What `userinfo` says of the address: `email_verified` true unless set (null leaves it out).
     verified_as: Option<Value>,
+    /// SQL the service runs (once, as the workspace) when it is asked to sign: what changes while the signer is away.
+    then: Option<(String, sqlx::PgPool)>,
 }
 
 /// A remote signing service (Cloud Signature Consortium API v2) and an OpenID Connect provider standing in on one local
@@ -2850,6 +2852,10 @@ async fn stand_in() -> (String, Arc<Mutex<Seen>>) {
                 let mut hash = STANDARD.decode(asked["hashes"][0].as_str().unwrap_or_default()).unwrap_or_default();
                 if kept.lock().unwrap().forge {
                     hash = Sha256::digest(b"another document").to_vec();
+                }
+                let then = kept.lock().unwrap().then.take();
+                if let Some((sql, pool)) = then {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await.expect("the stand-in's change");
                 }
                 let key = kept.lock().unwrap().key.clone().expect("a signer's key");
                 let sig: p256::ecdsa::Signature = key.sign_prehash(&hash).unwrap();
@@ -4687,6 +4693,48 @@ async fn paying() {
         assert!(m.contains("pay before you sign"), "{m}");
         assert_eq!(seen.lock().unwrap().signed, 0, "no signature at the trust service");
         assert_ne!(signer_row(&t.get(&w.asha, "SignRequest", dg).await, "Payer")["status"], json!("Signed"), "no payment, no signature");
+
+        // review Low-1: a hold that lapses between the phase-2 start and the service's answer stops the signature, both
+        // before the service is asked and under the request's lock; neither counts towards the signer's lockout.
+        t.pay(&w, &ana).await.expect("a payment page");
+        let pid = t.payment_of(&w, dg).await.1.unwrap();
+        t.authorise(&w, pid, 1).await;
+        assert_eq!(t.payment_of(&w, dg).await.0, json!("Authorized"));
+        let begin = || {
+            let (t, w, path) = (&t, &w, format!("/signing/{ana}/provider/start"));
+            async move {
+                let (_, step) = t.json(&w.acme, "POST", &path, None, Some(json!({}))).await.expect("phase 2");
+                param(step["redirect"].as_str().unwrap(), "state")
+            }
+        };
+        let back = |state: String| {
+            let (t, w) = (&t, &w);
+            async move {
+                let r = t.site(&w.acme, "GET", &format!("/provider/return?state={state}&code=c-2"), None, vec![]).await.unwrap();
+                r.headers.iter().find(|(k, _)| k == "location").unwrap().1.clone()
+            }
+        };
+        let failed = || {
+            let (t, w) = (&t, &w);
+            async move { signer_row(&t.get(&w.asha, "SignRequest", dg).await, "Payer")["failed_attempts"].as_i64().unwrap_or(0) }
+        };
+        let before = failed().await;
+        let state = begin().await;
+        t.sql(&w.acme, "update e_sign_request set payment_status = 'Lapsed' where tenant_id = $1 and id = $2", dg).await.unwrap();
+        assert!(back(state).await.ends_with("provider=expired"), "lapsed before the answer");
+        assert_eq!(seen.lock().unwrap().signed, 0, "the service is not asked to sign");
+        t.sql(&w.acme, "update e_sign_request set payment_status = 'Authorized' where tenant_id = $1 and id = $2", dg).await.unwrap();
+        let state = begin().await;
+        let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
+        let pool = sqlx::PgPool::connect(&url).await.expect("the stand-in's connection");
+        seen.lock().unwrap().then = Some((
+            format!("begin; select set_config('ferrum.tenant_id', '{}', true); update e_sign_request set payment_status = 'Lapsed' where id = '{dg}'; commit;", w.acme.id),
+            pool,
+        ));
+        assert!(back(state).await.ends_with("provider=expired"), "lapsed while the service signed");
+        assert_eq!(seen.lock().unwrap().signed, 1, "asked once, while it still read authorised");
+        assert_ne!(signer_row(&t.get(&w.asha, "SignRequest", dg).await, "Payer")["status"], json!("Signed"), "not applied under the lock");
+        assert_eq!(failed().await, before, "not the signer's failure");
     }
 
     // without_the_connector_a_payment_request_is_refused_at_send
