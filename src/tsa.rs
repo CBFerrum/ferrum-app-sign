@@ -152,7 +152,9 @@ pub async fn stamp(k: &Kernel, sys: &Ctx, connection: &str, digest: &[u8; 32]) -
         .ok_or_else(|| Error::Unavailable("the time-stamping authority gave no answer".into()))?;
     let bytes = k.read_file(sys, token_file).await.map(|f| f.2);
     let _ = k.delete_file(sys, token_file).await;
-    check(&bytes?, digest, &nonce).map_err(Error::Unavailable)
+    // Only no answer is "unreachable": an answer that does not check (refused, another digest, no nonce) is a fault of
+    // the authority's, never a reason to go without a stamp.
+    check(&bytes?, digest, &nonce).map_err(Error::invalid)
 }
 
 /// SHA-256 of a signature: what is time-stamped (RFC 3161 and the signature-time-stamp attribute of CAdES).

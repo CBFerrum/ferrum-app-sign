@@ -3818,6 +3818,36 @@ async fn unreachable_within_the_day() {
 }
 
 #[test]
+fn a_wrong_answer_from_the_authority_is_not_unreachable() {
+    run(wrong_answer_after_a_day());
+}
+
+/// review L-f: an authority that answers, but with something that is not a time stamp for this digest, is not
+/// "unreachable": a day late, the seal still waits (and says why) instead of going without a stamp.
+async fn wrong_answer_after_a_day() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut chunk = [0u8; 8192];
+            let _ = sock.read(&mut chunk).await;
+            let body = b"\x30\x03\x02\x01\x02";
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/timestamp-reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        }
+    });
+    let (t, acme, asha, mira, settings, id) = waiting_seal(25).await;
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa-wrong", &format!("http://{addr}"))).await.expect("the wrong authority");
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa-wrong"})), None).await.unwrap();
+    let outcome = ferrum_app_sign::maintenance(&t.k, acme.id).await;
+    assert!(!matches!(outcome, Err(Error::Unavailable(_))), "a wrong answer is not unreachable: {outcome:?}");
+    let r = t.get(&asha, "SignRequest", id).await;
+    assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "never sealed unstamped: {r:?}");
+}
+
+#[test]
 fn a_missing_time_stamp_connection_never_seals_unstamped() {
     run(missing_connection_after_a_day());
 }
