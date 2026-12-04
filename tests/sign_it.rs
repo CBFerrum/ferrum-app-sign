@@ -3863,8 +3863,9 @@ async fn missing_connection_after_a_day() {
     assert!(!matches!(outcome, Err(Error::Unavailable(_))), "a missing connection is not an unreachable authority: {outcome:?}");
     let r = t.get(&asha, "SignRequest", id).await;
     assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "never sealed unstamped: {r:?}");
-    // Put right, the next upkeep seals it with the authority's stamp.
+    // Put right, the next retry (its wait since the failure over) seals it with the authority's stamp.
     t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa"})), None).await.unwrap();
+    t.sql(&acme, "update e_sign_request set updated_at = now() - interval '1 hour' where tenant_id = $1 and id = $2", id).await.unwrap();
     t.maintenance(&acme).await;
     let verdict = t.action(&asha, id, "verify", json!({})).await;
     assert_eq!((verdict["status"].clone(), verdict["seal"]["timestamp"].clone()), (json!("Completed"), json!(STAMPED_AT)), "{verdict}");
@@ -4355,13 +4356,8 @@ async fn paying() {
     let pi = pi.expect("the payment");
     let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi, false).await.unwrap();
     assert_eq!(
-        (
-            p["capture"].clone(),
-            p["source_entity"].clone(),
-            p["purpose"].clone(),
-            p["amount"].as_str().map(|a| a.trim_end_matches('0').trim_end_matches('.').to_string())
-        ),
-        (json!("Manual"), json!("SignRequest"), json!("signing"), Some("500".to_string())),
+        (p["capture"].clone(), p["source_entity"].clone(), p["purpose"].clone(), p["amount"].as_str().and_then(|a| a.parse::<rust_decimal::Decimal>().ok())),
+        (json!("Manual"), json!("SignRequest"), json!("signing"), Some(rust_decimal::Decimal::from(500))),
         "{p:?}"
     );
     assert_eq!(
