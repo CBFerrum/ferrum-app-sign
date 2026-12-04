@@ -4262,9 +4262,14 @@ async fn paying() {
         let d = json!({"title": "Not mine", "document": t.upload(&sam, "s.pdf", &contract_pdf("Not mine")).await, "payment_amount": "5.00", "payment_role": "Payer",
             "spay_account": holding.to_string(), "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test"}],
             "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50)]});
-        let id = uid(&t.k.insert(&sam, "SignRequest", obj(d)).await.unwrap());
-        let m = refused(t.k.run_action(&sam, "SignRequest", id, "send", json!({})).await, "invalid");
-        assert!(m.contains("you may not use this payment account"), "{m}");
+        // The platform may already refuse the link to a record Sam cannot see; else Sign refuses it at send.
+        match t.k.insert(&sam, "SignRequest", obj(d)).await {
+            Ok(made) => {
+                let m = refused(t.k.run_action(&sam, "SignRequest", uid(&made), "send", json!({})).await, "invalid");
+                assert!(m.contains("you may not use this payment account"), "{m}");
+            }
+            Err(e) => panic!("the draft is kept, the account refused at send: {e:?}"),
+        }
     }
     let notices = || {
         let (t, w) = (&t, &w);
