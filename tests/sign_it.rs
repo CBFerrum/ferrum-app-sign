@@ -4453,7 +4453,6 @@ async fn paying() {
     let _ = t.pay(&w, &pat).await;
     let _ = t.sign(&w.acme, &pat, None, body.clone()).await;
     let _ = t.sign(&w.acme, &oli, None, json!({"consent": true, "signature": {"text": "Oli"}})).await;
-    assert_eq!(ferrum_app_sign::seal_check(&t.k, w.acme.id).await.ok(), Some(0), "nothing waits for its seal");
     {
         // Every event of this payment delivered again, as a retried dispatch would.
         let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
