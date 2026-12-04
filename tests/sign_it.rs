@@ -4485,6 +4485,40 @@ async fn paying() {
     t.dispatch().await;
     assert_eq!(t.payment_of(&w, r5).await.0, json!("Awaiting"), "another payment's event moves nothing");
 
+    // review M2: guards each caught by its own assertion.
+    let closing = |intent: Uuid| {
+        let (t, w) = (&t, &w);
+        async move {
+            let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+            let payload = json!({"intent": intent.to_string(), "source_entity": "SignRequest", "source_id": r5.to_string(), "purpose": "signing",
+                "status": "Open", "payable_until": "tomorrow noon"});
+            ferrum_kernel::outbox::enqueue(&mut tx, w.acme.id, "payments.intent_closing", Some("PaymentIntent"), Some(intent), payload).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let told = || {
+        let n = &notices;
+        async move { n().await.matches("may still take money").count() }
+    };
+    // Another payment's event names this request: it is not this request's payment, so the sender hears nothing.
+    closing(Uuid::now_v7()).await;
+    t.dispatch().await;
+    assert_eq!(told().await, 0, "another payment's closing is not this request's");
+    // The request's own payment's event, delivered twice (the same event): claimed once, told once.
+    closing(pi5).await;
+    t.dispatch().await;
+    assert_eq!(told().await, 1, "its own payment's closing is told");
+    t.sql(&w.acme, "update outbox set processed_at = null where tenant_id = $1 and topic = 'payments.intent_closing' and record_id = $2", pi5).await.unwrap();
+    t.dispatch().await;
+    assert_eq!(told().await, 1, "the same event delivered again is taken once");
+    // The terms of a sent request do not change, even by a system edit (which a person's corrections check lets through).
+    let system = ferrum_domain::util::sys(&w.asha);
+    let m = refused(t.k.update(&system, "SignRequest", r5, obj(json!({"payment_amount": "1.00"})), None).await, "invalid");
+    assert!(m.contains("the payment of a sent request does not change"), "{m}");
+    let m = refused(t.k.update(&system, "SignRequest", r5, obj(json!({"spay_account": w.manual.to_string()})), None).await, "invalid");
+    assert!(m.contains("the payment of a sent request does not change"), "{m}");
+    assert_eq!(t.get(&w.asha, "SignRequest", r5).await["spay_account"], json!(w.holding.to_string()));
+
     // a_hold_that_lapses_after_the_payer_signed_is_not_collected_and_asked_again (review M1, the lead's decision): the
     // signing completes, the payment reads Not Collected (never Taken), the sender is told at once, and Ask for Payment
     // Again makes one new payment, once per press.

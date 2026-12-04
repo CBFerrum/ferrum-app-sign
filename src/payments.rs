@@ -113,8 +113,10 @@ impl DocHook for PaymentHook {
         if status == "Draft" {
             return Ok(());
         }
-        let changed =
-            d(doc, "payment_amount") != amount.unwrap_or_default() || s(doc, "payment_role").map(str::to_string) != role || id(doc, "spay_account") != account;
+        // Only what the write carries is compared (a write of other fields leaves these out).
+        let changed = (doc.contains_key("payment_amount") && d(doc, "payment_amount") != amount.unwrap_or_default())
+            || (doc.contains_key("payment_role") && s(doc, "payment_role").map(str::to_string) != role)
+            || (doc.contains_key("spay_account") && id(doc, "spay_account") != account);
         if changed {
             return Err(Error::field("payment_amount", "the payment of a sent request does not change"));
         }
