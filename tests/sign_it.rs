@@ -1211,7 +1211,7 @@ async fn scenario() {
     let board = json!({"title": "Board consent", "document": t.upload(&asha, "board.pdf", &pdf).await, "allow_reassign": true,
         "signers": [
             {"role": "Director A", "name": "Dee", "email": "dee@board.test", "signing_order": 1, "signing_group": "Directors"},
-            {"role": "Director B", "name": "Dan", "email": "dan@board.test", "signing_order": 1, "signing_group": "Directors"},
+            {"role": "Director B", "name": "Dan", "email": "dan@board.test", "signing_order": 1, "signing_group": "Directors", "identity_number": "PNOEE-38001085718"},
             {"role": "Secretary", "name": "Sec", "email": "sec@board.test", "signing_order": 2},
             {"role": "Auditor", "name": "Aud", "email": "aud@board.test", "action": "Receive a Copy"}],
         "fields": [field("Director A", "Signature", "DA", 1, 72, 100, 200, 50), field("Director B", "Signature", "DB", 1, 320, 100, 200, 50),
@@ -1229,6 +1229,7 @@ async fn scenario() {
     let b = signer_row(&t.get(&asha, "SignRequest", board_id).await, "Director B");
     assert_eq!(b["email"], json!("dora@board.test"));
     assert!(b["reassigned_from"].as_str().unwrap().contains("Dan <dan@board.test>: Dan is away"));
+    assert!(b["identity_number"].is_null(), "the person before's identity number goes with them (review L-g): {b:?}");
     t.sign(&acme, &dee, None, json!({"consent": true, "signature": {"text": "Dee"}})).await.unwrap();
     let after = t.get(&asha, "SignRequest", board_id).await;
     assert_eq!((signer_row(&after, "Director B")["status"].clone(), signer_row(&after, "Secretary")["status"].clone()), (json!("Not Needed"), json!("Sent")));
