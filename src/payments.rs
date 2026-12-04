@@ -155,7 +155,9 @@ async fn currency(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Uuid) -> Result<(
 }
 
 /// `POST /signing/{token}/payment` (under the request's lock, the link opened): the paying signer's payment page. One payment
-/// per attempt (`sign-pay:{request}`, then `:{n}` after a lapse); a payment still payable is answered again.
+/// per attempt (`sign-pay:{request}`, then `:{n}` after a lapse); a payment still payable is answered again. Nothing of the
+/// signer's link goes to Payments (no return address: the signing page opens the payment page beside itself and reads its
+/// own state until the payment is confirmed), so no reader of payments can open the signer's page.
 pub(crate) async fn start(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, signer: &Doc) -> Result<Value> {
     if !asks(request) || !installed(ctx) {
         return Err(Error::invalid("no payment is asked on this request"));
@@ -189,12 +191,10 @@ pub(crate) async fn start(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, sig
     if let Some(end) = crate::time(request, "expires_at") {
         expires = expires.min(end);
     }
-    let out = Outbox::load(k, ctx, tx).await?;
-    let page = if notice::linked(signer) { out.session_link(request, signer, 60, false)?.0 } else { out.link(request, signer)? };
     let description: String = format!("{} {}", s(request, "number").unwrap_or_default(), s(request, "title").unwrap_or_default()).chars().take(200).collect();
     let values = json!({
         "account": account.to_string(), "amount": money(amount), "capture": "Manual", "payer_email": s(signer, "email"), "payer_name": s(signer, "name"),
-        "description": description, "source_entity": "SignRequest", "source_id": rid.to_string(), "purpose": "signing", "return_url": page,
+        "description": description, "source_entity": "SignRequest", "source_id": rid.to_string(), "purpose": "signing",
         "expires_at": ts(expires),
     });
     let key = if n == 0 { format!("sign-pay:{rid}") } else { format!("sign-pay:{rid}:{n}") };

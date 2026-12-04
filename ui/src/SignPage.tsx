@@ -400,22 +400,34 @@ export function Ready({
   const startPay = async () => {
     setBusy(true);
     setPayError(null);
+    // The payment page opens beside this one (opened now, while the press still counts as the signer's): this page keeps
+    // its link to itself and reads its own state until the payment is confirmed.
+    const tab = window.open("about:blank", "_blank");
+    if (tab) tab.opener = null;
     try {
       const r = await call("/payment", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       const body = await r.json().catch(() => null);
-      if (r.ok && typeof body?.pay_url === "string") return window.location.assign(body.pay_url);
+      if (r.ok && typeof body?.pay_url === "string") {
+        if (tab) tab.location.href = body.pay_url;
+        else window.open(body.pay_url, "_blank", "noopener");
+        const v = await call("");
+        return onChange(classify(v.status, await v.json().catch(() => null), hasCode));
+      }
+      tab?.close();
       if (r.status === 404 || r.status === 410) return onChange(classify(r.status, body, hasCode));
       setPayError(sentence(body?.message ?? "") || tr("Something went wrong ({status}).", { status: r.status }));
     } catch {
+      tab?.close();
       setPayError(offline());
     } finally {
       setBusy(false);
     }
   };
-  // Back from the payment page: the page reads the request every 3 s (at most 2 minutes) until the payment is confirmed.
+  // While the payment page is open beside it: the page reads the request every 3 s (at most 30 minutes) until the payment
+  // is confirmed.
   useEffect(() => {
     if (!payment?.mine || payment.status !== "Awaiting") return;
-    let left = 40;
+    let left = 600;
     const timer = setInterval(async () => {
       if (--left < 0) return clearInterval(timer);
       try {
