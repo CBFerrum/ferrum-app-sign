@@ -187,7 +187,7 @@ async fn tried_enough(k: &Kernel, ctx: &Ctx, id: Uuid) -> Result<bool> {
     Ok(n >= CONVERT_TRIES)
 }
 
-async fn forget(k: &Kernel, ctx: &Ctx, files: impl IntoIterator<Item = Uuid>) {
+async fn forget(k: &Kernel, ctx: &Ctx, files: Vec<Uuid>) {
     for f in files {
         let _ = k.delete_file(ctx, f).await;
     }
@@ -208,7 +208,7 @@ async fn convert_one(k: &Kernel, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let (name, _, bytes) = match read {
             Ok(v) => v,
             Err(e) => {
-                forget(k, ctx, made.iter().map(|m| m.pdf)).await;
+                forget(k, ctx, made.iter().map(|m| m.pdf).collect()).await;
                 return Err(e);
             }
         };
@@ -227,7 +227,7 @@ async fn convert_one(k: &Kernel, ctx: &Ctx, id: Uuid) -> Result<bool> {
                 break;
             }
             Err(e) => {
-                forget(k, ctx, made.iter().map(|m| m.pdf)).await;
+                forget(k, ctx, made.iter().map(|m| m.pdf).collect()).await;
                 return Err(e);
             }
         };
@@ -235,18 +235,18 @@ async fn convert_one(k: &Kernel, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let stored = match k.store_file(ctx, None, &format!("{stem}.pdf"), "application/pdf", &pdf).await {
             Ok(v) => v,
             Err(e) => {
-                forget(k, ctx, made.iter().map(|m| m.pdf)).await;
+                forget(k, ctx, made.iter().map(|m| m.pdf).collect()).await;
                 return Err(e);
             }
         };
         let Some(pdf) = stored.get("id").and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok()) else {
-            forget(k, ctx, made.iter().map(|m| m.pdf)).await;
+            forget(k, ctx, made.iter().map(|m| m.pdf).collect()).await;
             return Err(Error::internal("stored file without id"));
         };
         made.push(Made { row, path, pdf, from: crate::clean(&format!("{name} {sha}"), 255) });
     }
     if let Some(why) = failure {
-        forget(k, ctx, made.iter().map(|m| m.pdf)).await;
+        forget(k, ctx, made.iter().map(|m| m.pdf).collect()).await;
         not_converted(k, ctx, id, &why).await?;
         return Ok(false);
     }
@@ -255,7 +255,7 @@ async fn convert_one(k: &Kernel, ctx: &Ctx, id: Uuid) -> Result<bool> {
     let doc = crate::lock_request(k, ctx, &mut tx, id).await?;
     if s(&doc, "status") != Some("Draft") {
         tx.rollback().await?;
-        forget(k, ctx, made.iter().map(|m| m.pdf)).await;
+        forget(k, ctx, made.iter().map(|m| m.pdf).collect()).await;
         return Ok(false);
     }
     let mut patch = json!({"converting": false});
@@ -298,13 +298,13 @@ async fn convert_one(k: &Kernel, ctx: &Ctx, id: Uuid) -> Result<bool> {
         }
         Err(e @ (Error::Invalid(_) | Error::Validation(_))) => {
             tx.rollback().await?;
-            forget(k, ctx, made.iter().map(|m| m.pdf)).await;
+            forget(k, ctx, made.iter().map(|m| m.pdf).collect()).await;
             not_converted(k, ctx, id, &e.to_string()).await?;
             Ok(false)
         }
         Err(e) => {
             tx.rollback().await?;
-            forget(k, ctx, made.iter().map(|m| m.pdf)).await;
+            forget(k, ctx, made.iter().map(|m| m.pdf).collect()).await;
             Err(e)
         }
     }

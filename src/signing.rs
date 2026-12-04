@@ -646,8 +646,9 @@ pub async fn sign(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client, raw: &[
     .await;
     // A refusal, or a value not kept: its printed form goes.
     let kept: Vec<Uuid> = recorded.as_ref().map(|r| r.2.iter().map(|(_, f)| *f).collect()).unwrap_or_default();
-    for (_, file, _) in printed.iter().filter(|(_, f, _)| !kept.contains(f)) {
-        let _ = k.delete_file(&sys, *file).await;
+    let unkept: Vec<Uuid> = printed.iter().filter(|(_, f, _)| !kept.contains(f)).map(|(_, f, _)| *f).collect();
+    for file in unkept {
+        let _ = k.delete_file(&sys, file).await;
     }
     let (reply, seal_id, _) = recorded?;
     let Some(rid) = seal_id else { return Ok(reply) };
