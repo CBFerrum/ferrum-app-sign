@@ -4399,6 +4399,19 @@ async fn paying() {
     assert_eq!(payments_of(r1).await, 1, "one payment");
     assert_eq!(w.fake.calls(&format!("POST /payments/{}/capture", chosen(pi, 1))), 1, "one capture at the provider");
     assert_eq!(t.count(&w.acme, r1, "Payment Captured").await, 1, "the capture is recorded once on the request");
+    // The capture Sign asked, under its key: one receipt at the gate.
+    let keyed: i64 = {
+        let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
+        let n = sqlx::query_scalar("select count(*) from logic_effect where tenant_id = $1 and capability = 'payments.payment_intent.capture' and effect_key like $2")
+            .bind(w.acme.id)
+            .bind(format!("%sign-capture:{r1}%"))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        n
+    };
+    assert_eq!(keyed, 1, "one capture under the request's key");
     assert_eq!(t.payment_of(&w, r1).await.0, json!("Captured"));
     let refunds: i64 = t.scalar(&w.acme, "select count(*) from e_payment_refund where tenant_id = $1 and intent = $2", pi).await;
     assert_eq!(refunds, 0, "nothing a signer does refunds");
