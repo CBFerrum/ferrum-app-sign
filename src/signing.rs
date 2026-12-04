@@ -327,6 +327,12 @@ pub async fn view(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Resu
 /// `POST /signing/{token}/payment`: the paying signer's payment page (`{pay_url}`), started under the request's lock.
 pub async fn pay(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Result<Reply> {
     let gate = with_link(k, tenant, token_str, c, |o, mut tx, sys| async move {
+        // Paying is part of signing: with a code or a provider step asked, only once it is confirmed (a forwarded link
+        // opens no payment page).
+        if code_pending(&o) {
+            tx.commit().await?;
+            return Err(Error::Forbidden("confirm who you are before paying".into()));
+        }
         let answer = crate::payments::start(k, &sys, &mut tx, &o.request, &o.signer).await?;
         tx.commit().await?;
         Ok(answer)

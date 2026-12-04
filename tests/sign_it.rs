@@ -4274,6 +4274,19 @@ async fn paying() {
         assert!(m.contains("not your turn"), "{m}");
         assert_eq!(payments_of(seq).await, 0, "no payment before the payer's own step");
     }
+    {
+        // review L-e: with a code asked, the payment page opens only once the code is confirmed.
+        let d = json!({"title": "Coded", "document": t.upload(&w.asha, "c.pdf", &contract_pdf("Coded")).await, "verify_identity": "Text Code",
+            "payment_amount": "10.00", "payment_role": "Payer", "spay_account": w.holding.to_string(),
+            "signers": [{"role": "Payer", "name": "Pat", "email": "pat@payer.test", "phone": "+15550001111"}],
+            "fields": [field("Payer", "Signature", "P", 1, 72, 600, 200, 50)]});
+        let coded = uid(&t.k.insert(&w.asha, "SignRequest", obj(d)).await.unwrap());
+        let sent = t.action(&w.asha, coded, "send", json!({})).await;
+        let link = token_of(sent["signers"][0]["url"].as_str().unwrap());
+        let m = refused(t.pay(&w, &link).await, "forbidden");
+        assert!(m.contains("confirm who you are before paying"), "{m}");
+        assert_eq!(payments_of(coded).await, 0, "a forwarded link opens no payment page");
+    }
     // Whatever the payer posts, the payment is the maker's: the amount, the account, this request.
     let (_, first) = t
         .json(&w.acme, "POST", &format!("/signing/{pat}/payment"), None, Some(json!({"amount": "1.00", "account": w.manual.to_string(), "id": Uuid::now_v7().to_string(), "refund": true})))
