@@ -4516,6 +4516,18 @@ async fn paying() {
     assert!(r["status"] == json!("Completed") && r["sealed_document"].is_string(), "the document is completed whatever the payment: {r:?}");
     assert_eq!(r["payment_status"], json!("Capture Failed"));
     assert!(notices().await.contains("could not be taken"), "{}", notices().await);
+    // review Low-3: a refused capture can be asked again, once the payment it refused has ended.
+    let m = refused(t.k.run_action(&w.asha, "SignRequest", r2, "ask_payment", json!({})).await, "invalid");
+    assert!(m.contains("the earlier payment has not ended yet"), "{m}");
+    w.fake.set(&chosen(pi2, 1), "cancelled");
+    t.k.run_action(&w.mira, "PaymentIntent", pi2, "sync", Value::Null).await.expect("sync");
+    t.jobs().await;
+    t.dispatch().await;
+    let asked = t.action(&w.asha, r2, "ask_payment", json!({})).await;
+    assert_eq!(asked["payment_status"], json!("Awaiting"), "{asked}");
+    assert_ne!(t.payment_of(&w, r2).await.1, Some(pi2), "a new payment");
+    let made: i64 = t.scalar(&w.acme, "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text", r2).await;
+    assert_eq!(made, 2);
 
     // decline_voids_the_authorisation
     let (r3, pat3, oli3) = t.paid_request(&w, "Declined", "500.00", w.holding).await.expect("sent");
@@ -4650,6 +4662,10 @@ async fn paying() {
     let p = t.k.get(&acme_admin(&w), "PaymentIntent", pi6b, false).await.unwrap();
     assert_eq!((p["account"].clone(), p["capture"].clone()), (json!(w.holding.to_string()), json!("Automatic")), "{p:?}");
     assert!(p["amount"].as_str().is_some_and(|a| a.starts_with("120")), "{p:?}");
+    // review N1: a mailed payment is a link that stays open for days, not a page's hour.
+    let until = chrono::DateTime::parse_from_rfc3339(p["expires_at"].as_str().expect("expires_at")).expect("a time");
+    let left = until.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    assert!(left > chrono::Duration::days(6) && left <= chrono::Duration::days(90), "open for the account's link days: {left}");
     t.authorise(&w, pi6b, 1).await;
     t.jobs().await;
     t.dispatch().await;

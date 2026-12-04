@@ -291,6 +291,10 @@ async fn set(k: &Kernel, ctx: &Ctx, tx: &mut Tx, rid: Uuid, values: Value) -> Re
 /// sender told at once. A payment still under way is not asked again with its key: the next attempt's key is used.
 async fn not_collected(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Result<()> {
     let rid = crate::doc_id(request)?;
+    // A payment still live is released first (once, `sign-void:{rid}`): a hold paid later must not stay on the card.
+    if s(request, "payment_status") == Some("Awaiting") {
+        release(k, ctx, tx, request, "Not collected").await?;
+    }
     let n = int(request, "payment_attempt") + i64::from(s(request, "payment_status") == Some("Awaiting"));
     set(k, ctx, tx, rid, json!({"payment_status": "Not Collected", "payment_attempt": n})).await?;
     event::record(k, &sys(ctx), tx, request, Entry::new("Payment Failed", "system").details("Not collected: the hold lapsed")).await?;
@@ -307,17 +311,33 @@ pub(crate) async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Re
     if !asks(request) || !installed(ctx) {
         return Err(Error::invalid("no payment is asked on this request"));
     }
-    if s(request, "status") != Some("Completed") || s(request, "payment_status") != Some("Not Collected") {
+    let was = s(request, "payment_status");
+    if s(request, "status") != Some("Completed") || !matches!(was, Some("Not Collected" | "Capture Failed")) {
         return Err(Error::invalid("a payment is asked again only when it was not collected"));
+    }
+    // A capture refused for good: only once that payment has ended (no hold left on the payer's card).
+    if was == Some("Capture Failed")
+        && let Some(pi) = s(request, "payment_ref")
+    {
+        let p = read(k, ctx, tx, pi).await?;
+        if !matches!(p.get("status").and_then(Value::as_str), Some("Voided" | "Expired" | "Failed")) {
+            return Err(Error::invalid("the earlier payment has not ended yet: ask again once it is released"));
+        }
     }
     let payer = payer_row(request).ok_or_else(|| Error::invalid("no signer of the request pays"))?;
     let rid = crate::doc_id(request)?;
-    let n = int(request, "payment_attempt");
+    // The payer's own payment used the stored attempt's key: after a refused capture, the next one.
+    let n = int(request, "payment_attempt") + i64::from(was == Some("Capture Failed"));
     let account = id(request, "spay_account").ok_or_else(|| Error::invalid("the request names no payment account"))?;
+    // Mailed, so it is a payment link: open for the account's link days (default 7), not a page's 60 minutes.
+    let (_, _, acct) = currency(k, ctx, tx, account).await?;
+    let days = acct.get("link_days").and_then(Value::as_i64).filter(|d| (1..=90).contains(d)).unwrap_or(7);
+    let expires = ts(now() + chrono::Duration::days(days));
     let description: String = format!("{} {}", s(request, "number").unwrap_or_default(), s(request, "title").unwrap_or_default()).chars().take(200).collect();
     let values = json!({
         "account": account.to_string(), "amount": money(d(request, "payment_amount")), "capture": "Automatic", "payer_email": s(&payer, "email"),
         "payer_name": s(&payer, "name"), "description": description, "source_entity": "SignRequest", "source_id": rid.to_string(), "purpose": "signing",
+        "expires_at": expires,
     });
     let made = call(k, ctx, tx, CREATE, json!({"values": values}), Some(format!("sign-pay:{rid}:{n}"))).await?;
     let payment = made.get("id").and_then(Value::as_str).ok_or_else(|| Error::internal("Payments answered without its payment"))?.to_string();

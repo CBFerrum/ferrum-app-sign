@@ -323,7 +323,7 @@
     - name: ask_payment
       label: Ask for Payment Again
       permission: write
-      condition: "doc.status == 'Completed' && doc.payment_status == 'Not Collected'"
+      condition: "doc.status == 'Completed' && (doc.payment_status == 'Not Collected' || doc.payment_status == 'Capture Failed')"
       confirm: "The signer who pays is asked for the payment once more, outside the signing. Continue?"
       contract:
         effect: transactional_action

@@ -109,7 +109,7 @@ export function RequestView({ request: r }: { request: SignRequest }) {
             <Download size={15} aria-hidden="true" /> {tr("Download the signed copy")}
           </Button>
         )}
-        {r.status === "Completed" && r.payment_status === "Not Collected" && (
+        {r.status === "Completed" && (r.payment_status === "Not Collected" || r.payment_status === "Capture Failed") && (
           <Button variant="default" loading={busy === "ask_payment"} onClick={() => void askPayment()}>
             {tr("Ask for payment again")}
           </Button>
