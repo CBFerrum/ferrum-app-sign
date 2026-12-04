@@ -476,7 +476,7 @@ pub async fn start(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Res
         };
         // The signer who pays signs once their payment is authorised (S11-G8): the same rule on every signing path.
         if phase == 2 {
-            crate::payments::gate(&o.request, &o.signer)?;
+            crate::payments::gate(&sys, &o.request, &o.signer)?;
         }
         let name = connection_of(&o.request).ok_or_else(|| Error::invalid("the request names no provider"))?.to_string();
         let provider = load(&mut tx, sys.tenant, &name, k.settings.webhooks_allow_private).await?;
@@ -770,7 +770,7 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
     tx.commit().await?;
     let signer = at_turn(&request, sid)?;
     // A payment that lapsed since the start: no signature is asked of the service, and it is not the signer's failure.
-    unpaid(&request, &signer)?;
+    unpaid(sys, &request, &signer)?;
     let pending = s(&signer, "pending_file").and_then(|v| v.parse::<Uuid>().ok());
     let digest = s(&signer, "pending_digest").map(str::to_string);
     let (Some(pending), Some(digest)) = (pending, digest) else { return Err(Error::Conflict("nothing is waiting for your signature: start again".into())) };
@@ -854,7 +854,7 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
             return Err(Error::Conflict("the document changed while you were signing: start again".into()));
         }
         // Checked again under the lock: an authorisation that lapsed meanwhile stops the signature.
-        unpaid(&request, &signer)?;
+        unpaid(sys, &request, &signer)?;
         let old = s(&request, "working_document").and_then(document::file_id);
         document::attach(&mut tx, sys.tenant, file, "SignRequest", rid).await?;
         k.set_values_tx(sys, &mut tx, "SignRequest", rid, crate::request::obj(json!({"working_document": format!("/files/{file}"), "working_sha256": sha})))
@@ -911,8 +911,8 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
 
 /// The payment gate on the provider's return: a payer whose authorisation lapsed starts again (a Conflict: the return
 /// answers `expired`), never counted towards their lockout.
-fn unpaid(request: &Doc, signer: &Doc) -> Result<()> {
-    crate::payments::gate(request, signer).map_err(|_| Error::Conflict("pay again before you sign: open your link".into()))
+fn unpaid(sys: &Ctx, request: &Doc, signer: &Doc) -> Result<()> {
+    crate::payments::gate(sys, request, signer).map_err(|_| Error::Conflict("pay again before you sign: open your link".into()))
 }
 
 /// A provider's refusal: in the trail, and a failed attempt towards the signer's lockout.

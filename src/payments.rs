@@ -146,17 +146,30 @@ impl DocHook for PaymentHook {
 }
 
 /// Sign: the paying signer signs only once their payment is authorised. Other signers are not held by it.
-pub(crate) fn gate(request: &Doc, signer: &Doc) -> Result<()> {
+///
+/// Without the connector (removed after the request was sent) the payer is still held, and told plainly: the request asks a
+/// payment that cannot be taken now. The sender, told when the payer asks to pay, voids it and sends one without the payment
+/// (or has the connector installed again); a sent request's terms never change.
+pub(crate) fn gate(ctx: &Ctx, request: &Doc, signer: &Doc) -> Result<()> {
     if asks(request) && payer(request, signer) && s(request, "payment_status") != Some("Authorized") {
+        if !installed(ctx) {
+            return Err(Error::invalid("this request asks for a payment that cannot be taken now: use Pay to sign to tell the sender"));
+        }
         return Err(Error::invalid("pay before you sign: use Pay to sign on this page"));
     }
     Ok(())
 }
 
+/// What the payer is told when the workspace can no longer take the payment the request asks.
+pub(crate) const UNAVAILABLE: &str = "this request asks for a payment that cannot be taken now: the sender has been told";
+
 /// What the signer's page shows of the payment: how much, in which currency, where it stands, and whether this signer pays.
 pub(crate) async fn view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, signer: &Doc) -> Result<Value> {
-    if !asks(request) || !installed(ctx) {
+    if !asks(request) {
         return Ok(Value::Null);
+    }
+    if !installed(ctx) {
+        return Ok(json!({"amount": money(d(request, "payment_amount")), "currency": null, "status": "Unavailable", "mine": payer(request, signer)}));
     }
     let currency = match id(request, "spay_account") {
         Some(a) => currency(k, ctx, tx, a).await?.0,
@@ -182,12 +195,21 @@ async fn currency(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Uuid) -> Result<(
 /// per attempt (`sign-pay:{request}`, then `:{n}` after a lapse); a payment still payable is answered again. Nothing of the
 /// signer's link goes to Payments (no return address: the signing page opens the payment page beside itself and reads its
 /// own state until the payment is confirmed), so no reader of payments can open the signer's page.
+/// Without the connector the sender is told (in this transaction, which the caller commits) and the payer answered plainly.
 pub(crate) async fn start(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, signer: &Doc) -> Result<Value> {
-    if !asks(request) || !installed(ctx) {
+    if !asks(request) {
         return Err(Error::invalid("no payment is asked on this request"));
     }
     if !payer(request, signer) {
         return Err(Error::Forbidden("another signer pays for this request".into()));
+    }
+    if !installed(ctx) {
+        let title = format!(
+            "{} asks for a payment this workspace can no longer take (Sign's Payments connector is not installed): void it and send it without the payment, or install the connector again",
+            s(request, "number").unwrap_or_default()
+        );
+        notice::notify_sender(tx, ctx.tenant, request, &title, None).await?;
+        return Err(Error::Unavailable(UNAVAILABLE.into()));
     }
     if !matches!(s(request, "status"), Some("Sent" | "In Progress")) {
         return Err(Error::Conflict("the request changed meanwhile: open your link again".into()));

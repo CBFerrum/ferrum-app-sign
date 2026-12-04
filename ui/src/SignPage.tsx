@@ -754,7 +754,9 @@ export function Ready({
                 </p>
               ) : (
                 <p>
-                  {payment.status === "Lapsed"
+                  {payment.status === "Unavailable"
+                    ? tr("This payment cannot be taken right now. Press below to tell the sender; they will send the document again.")
+                    : payment.status === "Lapsed"
                     ? tr("The payment was not completed. Pay again to sign.")
                     : tr("Pay {amount} {currency} to sign", { amount: payment.amount, currency: payment.currency ?? "" })}
                 </p>

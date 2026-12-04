@@ -4728,7 +4728,10 @@ async fn paying() {
         let url = std::env::var("FERRUM_SIGN_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_sign_test".into());
         let pool = sqlx::PgPool::connect(&url).await.expect("the stand-in's connection");
         seen.lock().unwrap().then = Some((
-            format!("begin; select set_config('ferrum.tenant_id', '{}', true); update e_sign_request set payment_status = 'Lapsed' where id = '{dg}'; commit;", w.acme.id),
+            format!(
+                "begin; select set_config('ferrum.tenant_id', '{}', true); update e_sign_request set payment_status = 'Lapsed' where id = '{dg}'; commit;",
+                w.acme.id
+            ),
             pool,
         ));
         assert!(back(state).await.ends_with("provider=expired"), "lapsed while the service signed");
@@ -4745,6 +4748,20 @@ async fn paying() {
     let id = uid(&t.k.insert(&gina, "SignRequest", obj(d)).await.unwrap());
     let m = refused(t.k.run_action(&gina, "SignRequest", id, "send", json!({})).await, "invalid");
     assert!(m.contains("collecting a payment needs the Payments app and Sign's Payments connector (sign_payments)"), "{m}");
+
+    // review Low-5: the connector taken out after a request was sent: the payer is held and told plainly, and the sender is
+    // told when they ask to pay (the remedy is the sender's: void and send without the payment, or install it again).
+    let (r8, pat8, oli8) = t.paid_request(&w, "Switched off", "40.00", w.holding).await.expect("sent");
+    t.k.disable_packages(&w.acme.admin, &["sign_payments".to_string()]).await.expect("the connector taken out");
+    let (_, page) = t.view(&w.acme, &pat8, None).await.expect("the page");
+    assert_eq!((page["payment"]["status"].clone(), page["payment"]["mine"].clone()), (json!("Unavailable"), json!(true)), "{page}");
+    let m = refused(t.sign(&w.acme, &pat8, None, body.clone()).await, "invalid");
+    assert!(m.contains("cannot be taken now"), "{m}");
+    let paid = t.pay(&w, &pat8).await;
+    assert!(matches!(&paid, Err(Error::Unavailable(m)) if m.contains("the sender has been told")), "{paid:?}");
+    assert!(notices().await.contains("can no longer take"), "{}", notices().await);
+    t.sign(&w.acme, &oli8, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.expect("another signer is not held");
+    assert_eq!(t.get(&w.asha, "SignRequest", r8).await["status"], json!("In Progress"));
 }
 
 /// The workspace's administrator (reads any payment).
