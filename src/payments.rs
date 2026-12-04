@@ -87,9 +87,18 @@ pub(crate) async fn check_send(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, er
         errors.push(FieldError::new("spay_account", "choose the payment account"));
         return Ok(());
     };
-    match call(k, ctx, tx, ACCOUNT, json!({"id": account}), None).await {
-        Ok(a) if a.get("holds_money") == Some(&Value::Bool(true)) => {}
-        Ok(_) => errors.push(FieldError::new("spay_account", "this payment account cannot hold a payment until signing completes")),
+    match currency(k, ctx, tx, account).await {
+        Ok((code, places, a)) => {
+            if a.get("holds_money") != Some(&Value::Bool(true)) {
+                errors.push(FieldError::new("spay_account", "this payment account cannot hold a payment until signing completes"));
+            }
+            // Never rounded on the way: an amount finer than the account's currency is refused here.
+            let amount = d(doc, "payment_amount");
+            if amount.round_dp(places) != amount {
+                let code = code.unwrap_or_else(|| "the account's currency".into());
+                errors.push(FieldError::new("payment_amount", format!("{} is finer than {code} allows ({places} decimal places)", amount.normalize())));
+            }
+        }
         Err(e @ (Error::Retryable(_) | Error::Unavailable(_))) => return Err(e),
         Err(e) => errors.push(FieldError::new("spay_account", e.to_string())),
     }
@@ -144,7 +153,8 @@ pub(crate) async fn view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, sign
     Ok(json!({"amount": money(d(request, "payment_amount")), "currency": currency, "status": s(request, "payment_status"), "mine": payer(request, signer)}))
 }
 
-/// The account's currency: its code and its places, and the account as read.
+/// The account's currency: its code and its places, and the account as read (Payments' declared read). The currency is the
+/// platform's own core record (package `core`), not another app's.
 async fn currency(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Uuid) -> Result<(Option<String>, u32, Value)> {
     let acct = call(k, ctx, tx, ACCOUNT, json!({"id": account}), None).await?;
     let cur = match acct.get("currency").and_then(Value::as_str).and_then(|c| c.parse::<Uuid>().ok()) {
@@ -187,6 +197,7 @@ pub(crate) async fn start(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, sig
     let n = int(request, "payment_attempt");
     let account = id(request, "spay_account").ok_or_else(|| Error::invalid("the request names no payment account"))?;
     let (_, places, acct) = currency(k, ctx, tx, account).await?;
+    // Exact in the currency (checked at send); rounded only as a last guard.
     let amount = d(request, "payment_amount").round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero);
     let min = acct.get("min_page_minutes").and_then(Value::as_i64).unwrap_or(0);
     let mut expires = now() + chrono::Duration::minutes(min.max(30));

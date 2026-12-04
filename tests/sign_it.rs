@@ -4240,6 +4240,9 @@ async fn paying() {
     // an_account_that_cannot_hold_money_is_refused_at_send
     let m = refused(t.paid_request(&w, "Manual", "500.00", w.manual).await, "invalid");
     assert!(m.contains("this payment account cannot hold a payment until signing completes"), "{m}");
+    // review L-a: never rounded silently: an amount finer than the currency is refused at send.
+    let m = refused(t.paid_request(&w, "Fine", "500.005", w.holding).await, "invalid");
+    assert!(m.contains("500.005 is finer than USD allows (2 decimal places)"), "{m}");
 
     // the_payer_cannot_sign_before_authorisation
     let (r1, pat, oli) = t.paid_request(&w, "Lease", "500.00", w.holding).await.expect("sent");
