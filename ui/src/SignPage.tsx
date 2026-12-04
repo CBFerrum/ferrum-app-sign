@@ -409,7 +409,7 @@ export function Ready({
       const body = await r.json().catch(() => null);
       if (r.ok && typeof body?.pay_url === "string") {
         if (tab) tab.location.href = body.pay_url;
-        else window.open(body.pay_url, "_blank", "noopener");
+        else window.open(body.pay_url, "_blank", "noopener,noreferrer");
         const v = await call("");
         return onChange(classify(v.status, await v.json().catch(() => null), hasCode));
       }
@@ -754,7 +754,9 @@ export function Ready({
                 </p>
               ) : (
                 <p>
-                  {payment.status === "Lapsed"
+                  {payment.status === "Unavailable"
+                    ? tr("This payment cannot be taken right now. Press below to tell the sender; they will send the document again.")
+                    : payment.status === "Lapsed"
                     ? tr("The payment was not completed. Pay again to sign.")
                     : tr("Pay {amount} {currency} to sign", { amount: payment.amount, currency: payment.currency ?? "" })}
                 </p>

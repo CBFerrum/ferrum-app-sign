@@ -508,5 +508,6 @@
   "Payment asked again": "طُلب الدفع مرة أخرى",
   "Not collected: the hold lapsed": "لم يُحصَّل: انقضى الحجز",
   "Given back": "أُعيد",
-  "Disputed by the payer": "اعترض عليه الدافع"
+  "Disputed by the payer": "اعترض عليه الدافع",
+  "This payment cannot be taken right now. Press below to tell the sender; they will send the document again.": "لا يمكن تحصيل هذا الدفع الآن. اضغط أدناه لإبلاغ المرسل، وسيرسل المستند مرة أخرى."
 }

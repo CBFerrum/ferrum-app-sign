@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.1
+
+Package `sign` 0.3.9 (a signer field `stamp_wait_until`; Ask for Payment Again also from Capture Failed). Interface rebuilt (`ui/dist`).
+
+- **Ask for Payment Again is a link** (review N1): the payment is open for the account's link days (default 7), not a payment page's hour.
+- **A refused capture can be asked again** once its payment has ended; marking a payment Not Collected releases one still live first (review Low-3).
+- **A lapsed hold on the provider's return** stops the signature before the service is asked and again under the request's lock, answered as expired and never counted towards the signer's lockout (review Low-1).
+- **The signing page sends no referrer** (review Low-2): its address carries the signer's link.
+- **The connector taken out after sending** (review Low-5): the payer is held and told plainly; the sender is told and voids and sends again without the payment (or installs the connector again). A sent request's terms never change.
+- **A wrong answer from the time-stamping authority** on a digital signature applies nothing, is not the signer's failure, and the next start waits ten minutes so no second signature is spent before then (review Low-4).
+
 ## 0.8.0
 
 Needs the platform with `Kernel::convert_to_pdf` (S11-P1) and the agent rule for actions that make something leave later

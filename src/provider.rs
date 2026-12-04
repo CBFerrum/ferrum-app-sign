@@ -38,6 +38,8 @@ const PKCE: &[u8] = b"ferrum-sign/pkce/v1";
 /// Minutes a provider step, and a prepared revision, last.
 pub const MINUTES: i64 = 15;
 /// Revisions prepared for one signer in [`PREPARE_WINDOW_MINUTES`], at most: each is a PDF built and stored.
+/// How long a signer waits to sign again after the time-stamping authority answered wrongly.
+const STAMP_WAIT_MINUTES: i64 = 10;
 const MAX_PREPARED: i64 = 5;
 const PREPARE_WINDOW_MINUTES: i64 = 15;
 /// Certificates in a provider's chain, at most.
@@ -476,7 +478,7 @@ pub async fn start(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Res
         };
         // The signer who pays signs once their payment is authorised (S11-G8): the same rule on every signing path.
         if phase == 2 {
-            crate::payments::gate(&o.request, &o.signer)?;
+            crate::payments::gate(&sys, &o.request, &o.signer)?;
         }
         let name = connection_of(&o.request).ok_or_else(|| Error::invalid("the request names no provider"))?.to_string();
         let provider = load(&mut tx, sys.tenant, &name, k.settings.webhooks_allow_private).await?;
@@ -489,6 +491,12 @@ pub async fn start(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Res
                 n
             }
         };
+        // After a wrong answer from the time-stamping authority, the next signature waits (none spent before then).
+        if phase == 2
+            && let Some(until) = time(&o.signer, "stamp_wait_until").filter(|u| *u > now())
+        {
+            return Err(Error::TooManyRequests(format!("the time-stamping authority's answer did not check: try again after {}", crate::human(until))));
+        }
         // Each phase-2 start builds and stores a revision: counted per signer, under the request's lock.
         if phase == 2 {
             let made = crate::int(&o.signer, "pending_made");
@@ -769,6 +777,8 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
     let settings = settings::load(k, sys, &mut tx).await?;
     tx.commit().await?;
     let signer = at_turn(&request, sid)?;
+    // A payment that lapsed since the start: no signature is asked of the service, and it is not the signer's failure.
+    unpaid(sys, &request, &signer)?;
     let pending = s(&signer, "pending_file").and_then(|v| v.parse::<Uuid>().ok());
     let digest = s(&signer, "pending_digest").map(str::to_string);
     let (Some(pending), Some(digest)) = (pending, digest) else { return Err(Error::Conflict("nothing is waiting for your signature: start again".into())) };
@@ -822,6 +832,22 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
                     unstamped = true;
                     None
                 }
+                // An answer that does not check is the authority's fault, not the signer's: nothing is applied, the step
+                // answers "later" (no lockout) and the next start waits STAMP_WAIT_MINUTES, so no second signature at the
+                // service is spent before then.
+                Err(Error::Invalid(m)) => {
+                    let until = now() + chrono::Duration::minutes(STAMP_WAIT_MINUTES);
+                    with_retry(|| async {
+                        let mut tx = k.db.tenant_tx(sys.tenant).await?;
+                        crate::lock_request(k, sys, &mut tx, rid).await?;
+                        set_signer(k, sys, &mut tx, sid, json!({"stamp_wait_until": ts(until)})).await?;
+                        tx.commit().await?;
+                        Ok(())
+                    })
+                    .await?;
+                    tracing::warn!(tenant = %sys.tenant, request = %rid, "the time-stamping authority's answer did not check: {m}");
+                    return Err(Error::Unavailable(format!("the time-stamping authority's answer did not check: try again after {}", crate::human(until))));
+                }
                 Err(e) => return Err(e),
             },
             None => None,
@@ -852,7 +878,7 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
             return Err(Error::Conflict("the document changed while you were signing: start again".into()));
         }
         // Checked again under the lock: an authorisation that lapsed meanwhile stops the signature.
-        crate::payments::gate(&request, &signer)?;
+        unpaid(sys, &request, &signer)?;
         let old = s(&request, "working_document").and_then(document::file_id);
         document::attach(&mut tx, sys.tenant, file, "SignRequest", rid).await?;
         k.set_values_tx(sys, &mut tx, "SignRequest", rid, crate::request::obj(json!({"working_document": format!("/files/{file}"), "working_sha256": sha})))
@@ -905,6 +931,12 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
             Err(e)
         }
     }
+}
+
+/// The payment gate on the provider's return: a payer whose authorisation lapsed starts again (a Conflict: the return
+/// answers `expired`), never counted towards their lockout.
+fn unpaid(sys: &Ctx, request: &Doc, signer: &Doc) -> Result<()> {
+    crate::payments::gate(sys, request, signer).map_err(|_| Error::Conflict("pay again before you sign: open your link".into()))
 }
 
 /// A provider's refusal: in the trail, and a failed attempt towards the signer's lockout.

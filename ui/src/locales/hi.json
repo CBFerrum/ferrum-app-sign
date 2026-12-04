@@ -508,5 +508,6 @@
   "Payment asked again": "भुगतान फिर से माँगा गया",
   "Not collected: the hold lapsed": "वसूल नहीं हुआ: रोक समाप्त हो गई",
   "Given back": "लौटाया गया",
-  "Disputed by the payer": "भुगतानकर्ता ने विवाद किया"
+  "Disputed by the payer": "भुगतानकर्ता ने विवाद किया",
+  "This payment cannot be taken right now. Press below to tell the sender; they will send the document again.": "यह भुगतान अभी नहीं लिया जा सकता। प्रेषक को बताने के लिए नीचे दबाएँ; वे दस्तावेज़ फिर से भेजेंगे।"
 }

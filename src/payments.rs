@@ -146,17 +146,30 @@ impl DocHook for PaymentHook {
 }
 
 /// Sign: the paying signer signs only once their payment is authorised. Other signers are not held by it.
-pub(crate) fn gate(request: &Doc, signer: &Doc) -> Result<()> {
+///
+/// Without the connector (removed after the request was sent) the payer is still held, and told plainly: the request asks a
+/// payment that cannot be taken now. The sender, told when the payer asks to pay, voids it and sends one without the payment
+/// (or has the connector installed again); a sent request's terms never change.
+pub(crate) fn gate(ctx: &Ctx, request: &Doc, signer: &Doc) -> Result<()> {
     if asks(request) && payer(request, signer) && s(request, "payment_status") != Some("Authorized") {
+        if !installed(ctx) {
+            return Err(Error::invalid("this request asks for a payment that cannot be taken now: use Pay to sign to tell the sender"));
+        }
         return Err(Error::invalid("pay before you sign: use Pay to sign on this page"));
     }
     Ok(())
 }
 
+/// What the payer is told when the workspace can no longer take the payment the request asks.
+pub(crate) const UNAVAILABLE: &str = "this request asks for a payment that cannot be taken now: the sender has been told";
+
 /// What the signer's page shows of the payment: how much, in which currency, where it stands, and whether this signer pays.
 pub(crate) async fn view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, signer: &Doc) -> Result<Value> {
-    if !asks(request) || !installed(ctx) {
+    if !asks(request) {
         return Ok(Value::Null);
+    }
+    if !installed(ctx) {
+        return Ok(json!({"amount": money(d(request, "payment_amount")), "currency": null, "status": "Unavailable", "mine": payer(request, signer)}));
     }
     let currency = match id(request, "spay_account") {
         Some(a) => currency(k, ctx, tx, a).await?.0,
@@ -182,12 +195,21 @@ async fn currency(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Uuid) -> Result<(
 /// per attempt (`sign-pay:{request}`, then `:{n}` after a lapse); a payment still payable is answered again. Nothing of the
 /// signer's link goes to Payments (no return address: the signing page opens the payment page beside itself and reads its
 /// own state until the payment is confirmed), so no reader of payments can open the signer's page.
+/// Without the connector the sender is told (in this transaction, which the caller commits) and the payer answered plainly.
 pub(crate) async fn start(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, signer: &Doc) -> Result<Value> {
-    if !asks(request) || !installed(ctx) {
+    if !asks(request) {
         return Err(Error::invalid("no payment is asked on this request"));
     }
     if !payer(request, signer) {
         return Err(Error::Forbidden("another signer pays for this request".into()));
+    }
+    if !installed(ctx) {
+        let title = format!(
+            "{} asks for a payment this workspace can no longer take (Sign's Payments connector is not installed): void it and send it without the payment, or install the connector again",
+            s(request, "number").unwrap_or_default()
+        );
+        notice::notify_sender(tx, ctx.tenant, request, &title, None).await?;
+        return Err(Error::Unavailable(UNAVAILABLE.into()));
     }
     if !matches!(s(request, "status"), Some("Sent" | "In Progress")) {
         return Err(Error::Conflict("the request changed meanwhile: open your link again".into()));
@@ -291,6 +313,10 @@ async fn set(k: &Kernel, ctx: &Ctx, tx: &mut Tx, rid: Uuid, values: Value) -> Re
 /// sender told at once. A payment still under way is not asked again with its key: the next attempt's key is used.
 async fn not_collected(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Result<()> {
     let rid = crate::doc_id(request)?;
+    // A payment still live is released first (once, `sign-void:{rid}`): a hold paid later must not stay on the card.
+    if s(request, "payment_status") == Some("Awaiting") {
+        release(k, ctx, tx, request, "Not collected").await?;
+    }
     let n = int(request, "payment_attempt") + i64::from(s(request, "payment_status") == Some("Awaiting"));
     set(k, ctx, tx, rid, json!({"payment_status": "Not Collected", "payment_attempt": n})).await?;
     event::record(k, &sys(ctx), tx, request, Entry::new("Payment Failed", "system").details("Not collected: the hold lapsed")).await?;
@@ -307,17 +333,33 @@ pub(crate) async fn ask(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc) -> Re
     if !asks(request) || !installed(ctx) {
         return Err(Error::invalid("no payment is asked on this request"));
     }
-    if s(request, "status") != Some("Completed") || s(request, "payment_status") != Some("Not Collected") {
+    let was = s(request, "payment_status");
+    if s(request, "status") != Some("Completed") || !matches!(was, Some("Not Collected" | "Capture Failed")) {
         return Err(Error::invalid("a payment is asked again only when it was not collected"));
+    }
+    // A capture refused for good: only once that payment has ended (no hold left on the payer's card).
+    if was == Some("Capture Failed")
+        && let Some(pi) = s(request, "payment_ref")
+    {
+        let p = read(k, ctx, tx, pi).await?;
+        if !matches!(p.get("status").and_then(Value::as_str), Some("Voided" | "Expired" | "Failed")) {
+            return Err(Error::invalid("the earlier payment has not ended yet: ask again once it is released"));
+        }
     }
     let payer = payer_row(request).ok_or_else(|| Error::invalid("no signer of the request pays"))?;
     let rid = crate::doc_id(request)?;
-    let n = int(request, "payment_attempt");
+    // The payer's own payment used the stored attempt's key: after a refused capture, the next one.
+    let n = int(request, "payment_attempt") + i64::from(was == Some("Capture Failed"));
     let account = id(request, "spay_account").ok_or_else(|| Error::invalid("the request names no payment account"))?;
+    // Mailed, so it is a payment link: open for the account's link days (default 7), not a page's 60 minutes.
+    let (_, _, acct) = currency(k, ctx, tx, account).await?;
+    let days = acct.get("link_days").and_then(Value::as_i64).filter(|d| (1..=90).contains(d)).unwrap_or(7);
+    let expires = ts(now() + chrono::Duration::days(days));
     let description: String = format!("{} {}", s(request, "number").unwrap_or_default(), s(request, "title").unwrap_or_default()).chars().take(200).collect();
     let values = json!({
         "account": account.to_string(), "amount": money(d(request, "payment_amount")), "capture": "Automatic", "payer_email": s(&payer, "email"),
         "payer_name": s(&payer, "name"), "description": description, "source_entity": "SignRequest", "source_id": rid.to_string(), "purpose": "signing",
+        "expires_at": expires,
     });
     let made = call(k, ctx, tx, CREATE, json!({"values": values}), Some(format!("sign-pay:{rid}:{n}"))).await?;
     let payment = made.get("id").and_then(Value::as_str).ok_or_else(|| Error::internal("Payments answered without its payment"))?.to_string();

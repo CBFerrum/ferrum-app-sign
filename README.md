@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.8.0-4f46e5?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.1-4f46e5?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 [![CI](https://github.com/CBFerrum/ferrum-app-sign/actions/workflows/ci.yml/badge.svg)](https://github.com/CBFerrum/ferrum-app-sign/actions/workflows/ci.yml)
@@ -41,7 +41,7 @@ Ferrum Sign is for teams that send contracts, offers, forms and approvals to be 
 
 | | |
 |---|---|
-| 📦 **Version** | 0.8.0 |
+| 📦 **Version** | 0.8.1 |
 | 🖥️ **Kind** | Its own interface at `/sign/` and a page for signers at `/sign/s/{workspace}/{token}`, with Ferrum's records screens for the rest |
 | ➕ **What it adds** | 7 entities in one package, 2 roles, 3 reports, a launcher app, a Create menu entry, one message template, 4 events other apps can follow, an assistant |
 | 🧱 **Depends on** | The platform's `core` package. Nothing else is required |
@@ -358,6 +358,7 @@ Sign is compared with DocuSign, Adobe Acrobat Sign, Dropbox Sign, Zoho Sign and 
 
 ### ✅ Recently shipped
 
+- [x] **0.8.1** Ask for Payment Again makes a payment link open for days; a refused capture can be asked again; the signing page sends no referrer; a payment gone with the connector is said plainly; a wrong answer from the time-stamping authority is never the signer's failure.
 - [x] **0.8.0** A payment collected at signing (with the Payments app and Sign's Payments connector): authorised by the payer before they sign, taken when everyone has signed, released otherwise; Word, Excel and PowerPoint files as the source, made PDFs by the server's PDF service; field values in any script printed by the PDF service; a certificate without an e-mail address matched by the identity number the sender gave; the app that opened a signer's page gets them back (`return_url`); the fallback signing page in the visitor's language and the address's brand; a seal or a digital signature without a time stamp only when the authority cannot be reached, and said so; https only for signing and identity connections; preparing a digital signature limited per signer.
 - [x] **0.7.0** Advanced and Qualified signatures through a remote signing service (a person's choice for an agent), each signer with their own certificate; signers confirmed by an identity provider; a typed signature in any script; a seal without a time stamp only when the authority cannot be reached for a day after the last signature (said on the certificate and in the trail).
 - [x] **0.6.1** Security fixes to the digital seal: a seal key given with Set Seal no longer reaches the audit trail; a seal certificate out of its dates or not issued for signing is refused; PAdES baseline signed attributes; an attachment only after the signer's one-time code. **Upgrade note:** a seal key given with Set Seal before this release was recorded in the audit trail: replace the key and certificate.
