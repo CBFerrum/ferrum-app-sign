@@ -4469,6 +4469,24 @@ async fn paying() {
     t.dispatch().await;
     assert_eq!(t.payment_of(&w, r5).await.0, json!("Awaiting"), "another payment's event moves nothing");
 
+    // a_digital_payer_signs_only_after_paying (review H1): the provider path holds the same rule as the page's.
+    {
+        let (seen, authority, _) = providers(&t, &w.acme).await;
+        let d = json!({"title": "Digital", "document": t.upload(&w.asha, "dg.pdf", &contract_pdf("Digital")).await, "signature_level": "Qualified",
+            "signing_provider": "qtsp", "payment_amount": "20.00", "payment_role": "Payer", "spay_account": w.holding.to_string(),
+            "signers": [{"role": "Payer", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
+            "fields": [field("Payer", "Signature", "A", 1, 72, 600, 200, 50)]});
+        let dg = uid(&t.k.insert(&w.asha, "SignRequest", obj(d)).await.unwrap());
+        let sent = t.action(&w.asha, dg, "send", json!({})).await;
+        let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
+        acting_for(&seen, &authority, "Ana Alves", "ana@client.test");
+        assert!(provider_round(&t, &w.acme, &ana).await.ends_with("provider=done"), "phase 1: who they are");
+        let m = refused(t.json(&w.acme, "POST", &format!("/signing/{ana}/provider/start"), None, Some(json!({}))).await, "invalid");
+        assert!(m.contains("pay before you sign"), "{m}");
+        assert_eq!(seen.lock().unwrap().signed, 0, "no signature at the trust service");
+        assert_ne!(signer_row(&t.get(&w.asha, "SignRequest", dg).await, "Payer")["status"], json!("Signed"), "no payment, no signature");
+    }
+
     // without_the_connector_a_payment_request_is_refused_at_send
     let globex = t.tenant("globex", &["sign"], "UTC").await;
     let gina = t.user(&globex, "gina@globex.test", "Gina", &["Sign User"]).await;

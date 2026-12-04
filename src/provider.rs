@@ -474,6 +474,10 @@ pub async fn start(k: &Kernel, tenant: Uuid, token_str: &str, c: &Client) -> Res
             (true, true) => 2,
             (true, false) => return Err(Error::invalid("your identity is already confirmed")),
         };
+        // The signer who pays signs once their payment is authorised (S11-G8): the same rule on every signing path.
+        if phase == 2 {
+            crate::payments::gate(&o.request, &o.signer)?;
+        }
         let name = connection_of(&o.request).ok_or_else(|| Error::invalid("the request names no provider"))?.to_string();
         let provider = load(&mut tx, sys.tenant, &name, k.settings.webhooks_allow_private).await?;
         let out = Outbox::load(k, &sys, &mut tx).await?;
@@ -847,6 +851,8 @@ async fn signed(k: &Kernel, sys: &Ctx, rid: Uuid, sid: Uuid, provider: &Provider
         if s(&signer, "pending_base") != s(&request, "working_sha256").or(s(&request, "document_sha256")) {
             return Err(Error::Conflict("the document changed while you were signing: start again".into()));
         }
+        // Checked again under the lock: an authorisation that lapsed meanwhile stops the signature.
+        crate::payments::gate(&request, &signer)?;
         let old = s(&request, "working_document").and_then(document::file_id);
         document::attach(&mut tx, sys.tenant, file, "SignRequest", rid).await?;
         k.set_values_tx(sys, &mut tx, "SignRequest", rid, crate::request::obj(json!({"working_document": format!("/files/{file}"), "working_sha256": sha})))
