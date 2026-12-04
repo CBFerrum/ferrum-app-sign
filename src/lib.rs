@@ -303,6 +303,12 @@ mod tests {
     }
 
     #[test]
+    fn the_signing_page_sends_no_referrer() {
+        // Its address carries the signer's link (and a session): opening the payment page must not pass it on.
+        assert!(include_str!("../ui/dist/index.html").contains(r#"<meta name="referrer" content="no-referrer""#));
+    }
+
+    #[test]
     fn the_interface_is_a_release_the_platform_takes() {
         let m = ferrum_apps::AppManifest::parse(MANIFEST).expect("app.yaml");
         assert_eq!(m.routes(), vec![("sign".to_string(), vec![])]);
