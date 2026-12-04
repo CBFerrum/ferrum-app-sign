@@ -197,6 +197,7 @@
     - {name: pending_base, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true, description: "SHA-256 of the working document the prepared revision was made from"}
     - {name: pending_made, type: int, read_only: true, hidden: true, no_copy: true, description: "Revisions prepared for this signer in the current quarter hour"}
     - {name: pending_window, type: datetime, read_only: true, hidden: true, no_copy: true}
+    - {name: stamp_wait_until, type: datetime, read_only: true, hidden: true, no_copy: true, description: "After a wrong answer from the time-stamping authority, when the signer may sign again"}
     - {name: provider_nonce, type: data, max_length: 64, read_only: true, hidden: true, no_copy: true, description: "Bound into the provider step's state; changed when the signer is reassigned, so a step under way no longer counts"}
 
 - name: SignRequest

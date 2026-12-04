@@ -3824,14 +3824,8 @@ async fn unreachable_within_the_day() {
     assert!(r["status"] == json!("In Progress") && r["sealed_document"].is_null() && r["seal_error"].is_string(), "{r:?}");
 }
 
-#[test]
-fn a_wrong_answer_from_the_authority_is_not_unreachable() {
-    run(wrong_answer_after_a_day());
-}
-
-/// review L-f: an authority that answers, but with something that is not a time stamp for this digest, is not
-/// "unreachable": a day late, the seal still waits (and says why) instead of going without a stamp.
-async fn wrong_answer_after_a_day() {
+/// An authority that answers, but never a time stamp (a refusal with no token).
+async fn stand_in_wrong() -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3845,8 +3839,58 @@ async fn wrong_answer_after_a_day() {
             let _ = sock.write_all(body).await;
         }
     });
+    format!("http://{addr}")
+}
+
+#[test]
+fn a_wrong_stamp_on_a_digital_signature_waits_and_is_not_the_signers_failure() {
+    run(digital_wrong_stamp());
+}
+
+/// review Low-4: the authority answers wrongly when a digital signer comes back: nothing is applied, the return answers
+/// `later` (not counted towards the lockout), and the next start waits, so no second signature is spent before then.
+async fn digital_wrong_stamp() {
+    let t = boot(KernelSettings { webhooks_allow_private: true, ..Default::default() }).await;
+    let acme = t.tenant("acme", &["sign"], "UTC").await;
+    let asha = t.user(&acme, "asha@acme.test", "Asha Rao", &["Sign User"]).await;
+    let mira = t.user(&acme, "mira@acme.test", "Mira Chen", &["Sign Manager"]).await;
+    let (seen, authority, _) = providers(&t, &acme).await;
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_wrong", &stand_in_wrong().await)).await.expect("the wrong authority");
+    let d = json!({"title": "Wrong stamp", "document": t.upload(&asha, "w.pdf", &contract_pdf("Wrong stamp")).await, "signature_level": "Qualified",
+        "signing_provider": "qtsp", "signers": [{"role": "Ana", "name": "Ana Alves", "email": "ana@client.test", "signing_order": 1}],
+        "fields": [field("Ana", "Signature", "A", 1, 72, 600, 200, 50)]});
+    let id = uid(&t.k.insert(&asha, "SignRequest", obj(d)).await.unwrap());
+    let sent = t.action(&asha, id, "send", json!({})).await;
+    let ana = token_of(sent["signers"][0]["url"].as_str().unwrap());
+    let settings = uid(&t.list(&mira, "SignSettings", json!({})).await[0]);
+    t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa_wrong"})), None).await.unwrap();
+    acting_for(&seen, &authority, "Ana Alves", "ana@client.test");
+    assert!(provider_round(&t, &acme, &ana).await.ends_with("provider=done"), "phase 1");
+    let back = provider_round(&t, &acme, &ana).await;
+    assert!(back.ends_with("provider=later"), "the authority's fault, not the signer's: {back}");
+    let row = signer_row(&t.get(&asha, "SignRequest", id).await, "Ana");
+    assert!(row["status"] != json!("Signed") && row["failed_attempts"].as_i64().unwrap_or(0) == 0, "nothing applied, nothing counted: {row:?}");
+    assert_eq!(seen.lock().unwrap().signed, 1);
+    let start = format!("/signing/{ana}/provider/start");
+    let m = refused(t.json(&acme, "POST", &start, None, Some(json!({}))).await, "too many");
+    assert!(m.contains("try again after"), "{m}");
+    assert_eq!(seen.lock().unwrap().signed, 1, "no second signature before the wait is over");
+    let signers = ferrum_kernel::ddl::q(&acme.admin.schema.entity("SignRequest").unwrap().children["signers"].table);
+    t.sql(&acme, &format!("update {signers} set stamp_wait_until = now() - interval '1 minute' where tenant_id = $1 and parent_id = $2"), id).await.unwrap();
+    let (_, step) = t.json(&acme, "POST", &start, None, Some(json!({}))).await.expect("after the wait");
+    assert!(step["redirect"].is_string(), "{step}");
+}
+
+#[test]
+fn a_wrong_answer_from_the_authority_is_not_unreachable() {
+    run(wrong_answer_after_a_day());
+}
+
+/// review L-f: an authority that answers, but with something that is not a time stamp for this digest, is not
+/// "unreachable": a day late, the seal still waits (and says why) instead of going without a stamp.
+async fn wrong_answer_after_a_day() {
     let (t, acme, asha, mira, settings, id) = waiting_seal(25).await;
-    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_wrong", &format!("http://{addr}"))).await.expect("the wrong authority");
+    t.k.save_connection_def(&acme.admin, None, &tsa_connection("tsa_wrong", &stand_in_wrong().await)).await.expect("the wrong authority");
     t.k.update(&mira, "SignSettings", settings, obj(json!({"timestamp_connection": "tsa_wrong"})), None).await.unwrap();
     let outcome = ferrum_app_sign::maintenance(&t.k, acme.id).await;
     assert!(!matches!(outcome, Err(Error::Unavailable(_))), "a wrong answer is not unreachable: {outcome:?}");
