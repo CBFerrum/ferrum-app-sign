@@ -350,11 +350,8 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, request: &Doc, topic: Option
             set(k, ctx, tx, rid, json!({"payment_status": "Captured"})).await?;
             event::record(k, &sys(ctx), tx, request, Entry::new("Payment Captured", "system").details(pi)).await?;
         }
-        ("Awaiting", "Authorized") if !open => {
-            let key = format!("sign-capture:{rid}:{}", int(request, "payment_attempt"));
-            call(k, ctx, tx, CAPTURE, json!({"id": pi}), Some(key)).await?;
-            set(k, ctx, tx, rid, json!({"payment_status": "Capturing"})).await?;
-        }
+        // Asked again with an automatic capture: Payments takes it; nothing to do until it reads Captured.
+        ("Awaiting", "Authorized") if !open => return Ok(false),
         ("Awaiting", "Voided" | "Expired" | "Failed") if !open => {
             set(k, ctx, tx, rid, json!({"payment_status": "Not Collected"})).await?;
             let title = format!("The payment asked again for {number} was not made");
