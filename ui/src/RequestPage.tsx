@@ -616,6 +616,10 @@ function paymentWords(r: SignRequest): string {
       return tr("Lapsed: {name} must pay again", { name });
     case "Not Collected":
       return tr("Not collected: the hold lapsed");
+    case "Refunded":
+      return tr("Given back");
+    case "Disputed":
+      return tr("Disputed by the payer");
     default:
       return tr("Asked when the request is sent");
   }

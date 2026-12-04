@@ -4419,6 +4419,14 @@ async fn paying() {
     let refunds: i64 = t.scalar(&w.acme, "select count(*) from e_payment_refund where tenant_id = $1 and intent = $2", pi).await;
     assert_eq!(refunds, 0, "nothing a signer does refunds");
 
+    // review L-d: a refund after the capture shows on the request, never "taken".
+    t.k.run_action(&w.mira, "PaymentIntent", pi, "refund", json!({"reason": "Requested by Customer", "approve": true})).await.expect("a refund");
+    for _ in 0..3 {
+        t.jobs().await;
+        t.dispatch().await;
+    }
+    assert_eq!(t.payment_of(&w, r1).await.0, json!("Refunded"), "{:?}", t.k.get(&acme_admin(&w), "PaymentIntent", pi, false).await);
+
     // a_refused_capture_leaves_the_request_completed_and_says_so
     let (r2, pat2, oli2) = t.paid_request(&w, "Refused", "500.00", w.holding).await.expect("sent");
     t.sign(&w.acme, &oli2, None, json!({"consent": true, "signature": {"text": "Oli"}})).await.unwrap();

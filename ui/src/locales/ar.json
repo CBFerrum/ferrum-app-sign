@@ -506,5 +506,7 @@
   "Asked when the request is sent": "تُطلب عند إرسال الطلب",
   "Ask for payment again": "طلب الدفع مرة أخرى",
   "Payment asked again": "طُلب الدفع مرة أخرى",
-  "Not collected: the hold lapsed": "لم يُحصَّل: انقضى الحجز"
+  "Not collected: the hold lapsed": "لم يُحصَّل: انقضى الحجز",
+  "Given back": "أُعيد",
+  "Disputed by the payer": "اعترض عليه الدافع"
 }

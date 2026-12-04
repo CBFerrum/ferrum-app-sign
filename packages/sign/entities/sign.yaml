@@ -239,7 +239,7 @@
     - {name: expires_on, type: date, in_list: true, description: "Last day to sign, in the workspace's time zone; empty = Sign Settings' link expiry after sending"}
     - {name: payment_amount, type: decimal, min: "0", description: "Collected from the paying signer: authorised before they sign, taken when everyone has signed (needs the Payments app)"}
     - {name: payment_role, type: data, max_length: 60, description: "The signer role that pays"}
-    - {name: payment_status, type: select, options: [Awaiting, Authorized, Capturing, Captured, Capture Failed, Voiding, Voided, Lapsed, Not Collected], read_only: true, no_copy: true, in_filter: true}
+    - {name: payment_status, type: select, options: [Awaiting, Authorized, Capturing, Captured, Capture Failed, Voiding, Voided, Lapsed, Not Collected, Refunded, Disputed], read_only: true, no_copy: true, in_filter: true}
     - {name: payment_ref, type: data, max_length: 36, read_only: true, no_copy: true, description: "The payment (Payments)"}
     - {name: payment_attempt, type: int, default: 0, read_only: true, hidden: true, no_copy: true}
     - {name: expires_at, type: datetime, read_only: true, no_copy: true, description: "The moment signing links stop working (the end of the expiry day)"}
