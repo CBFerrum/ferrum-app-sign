@@ -110,7 +110,7 @@ export function RequestView({ request: r }: { request: SignRequest }) {
           </Button>
         )}
         {r.status === "Completed" && r.payment_status === "Not Collected" && (
-          <Button variant="secondary" loading={busy === "ask_payment"} onClick={() => void askPayment()}>
+          <Button variant="default" loading={busy === "ask_payment"} onClick={() => void askPayment()}>
             {tr("Ask for payment again")}
           </Button>
         )}
