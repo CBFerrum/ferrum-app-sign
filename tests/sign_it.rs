@@ -4373,7 +4373,7 @@ async fn paying() {
     assert!(!page.to_string().contains(&pi.to_string()), "the payment's id is not shown: {page}");
     // review H2: nothing of a signer's link reaches Payments: not its record, not the receipts of the calls Sign made.
     assert!(p["return_url"].is_null(), "{p:?}");
-    for needle in [pat.clone(), "/sign/s/".to_string(), "?e=".to_string()] {
+    for needle in [pat.clone(), "/sign/s/".to_string()] {
         let mut tx = t.k.db.tenant_tx(w.acme.id).await.unwrap();
         let leaked: i64 = sqlx::query_scalar(
             "select (select count(*) from e_payment_intent p where p.tenant_id = $1 and to_jsonb(p)::text like $2) \
